@@ -1,0 +1,560 @@
+# senv : .env chiffré avec age + YubiKey (age-plugin-yubikey)
+# Version 0.2
+#
+# Compatible bash 3.2+ : Linux, macOS, Windows (Git Bash / MSYS2), WSL.
+#
+# Installation complète après un git clone :
+#     bash senv.sh setup
+#
+# Commandes :
+#     senv setup              installation + ~/.bashrc + dépendances + clé YubiKey
+#     senv setup-key [nom]    crée la clé dans la YubiKey (toucher, sans PIN) puis register
+#     senv register           enregistre l'identité YubiKey et le destinataire age
+#     senv init [.env] [sortie]  chiffre un .env en clair vers .env.secure
+#     senv decode [fichier]   déchiffre et charge les variables dans le shell courant
+#     senv unset  [fichier]   déchiffre et supprime ces variables du shell courant
+#     senv edit   [fichier]   déchiffre, ouvre dans vim, rechiffre
+#     senv rekey  [fichier]   rechiffre vers la clé actuelle (migration d'une ancienne clé)
+#     senv version            affiche la version
+#     senv help               aide
+#
+# Fichier chiffré : celui passé en paramètre, sinon ./.env.secure (dossier courant).
+# Chaque projet a ainsi son propre .env.secure.
+#
+# Variable optionnelle :
+#     SENV_DIR   dossier de config     (défaut : ~/.config/senv)
+
+# Version affichée au début de chaque commande (permet de vérifier
+# que la mise à jour a bien été prise en compte).
+SENV_VERSION=0.2
+
+# Chemin absolu de ce fichier, mémorisé au chargement (utilisé par setup).
+_SENV_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
+
+senv() {
+  local cfg="${SENV_DIR:-$HOME/.config/senv}"
+  local file="${2:-.env.secure}"
+  local id="$cfg/identity.txt"
+  local rcp="$cfg/recipients.txt"
+
+  echo "senv: version $SENV_VERSION" >&2
+
+  case "${1:-}" in
+    version|-v|--version) return 0 ;;
+    setup) _senv_setup "$cfg" "$id" "$rcp"; return ;;
+    ""|help|-h|--help) _senv_usage; return 0 ;;
+    setup-key|register|init|decode|unset|edit|rekey) ;;
+    *) echo "senv: commande inconnue : $1" >&2; _senv_usage; return 2 ;;
+  esac
+
+  _senv_check_deps || return 1
+
+  case "$1" in
+    setup-key) _senv_setup_key "${2:-senv}" && _senv_register "$cfg" "$id" "$rcp" ;;
+    register)  _senv_register "$cfg" "$id" "$rcp" ;;
+    init)      _senv_import "${2:-.env}" "${3:-}" "$rcp" ;;
+    decode)    _senv_decode "$file" "$id" ;;
+    unset)     _senv_unset "$file" "$id" ;;
+    edit)      _senv_edit "$file" "$id" "$rcp" ;;
+    rekey)     _senv_rekey "$file" "$rcp" ;;
+  esac
+}
+
+_senv_usage() {
+  cat >&2 <<'EOF'
+usage: senv <commande> [arguments]
+
+Installation :
+  setup                   installation, ~/.bashrc, dépendances, clé YubiKey
+  setup-key [nom]         crée une clé age sur la YubiKey (toucher, sans PIN)
+  register                enregistre l'identité et le destinataire de la YubiKey
+
+Fichiers (par défaut ./.env.secure dans le dossier courant) :
+  init [.env] [sortie]    chiffre un .env en clair (défaut ./.env)
+                          vers sortie (défaut : .env.secure à côté du .env)
+  decode [fichier]        charge les variables dans le shell courant
+  unset [fichier]         supprime ces variables du shell courant
+  edit [fichier]          édite dans vim puis rechiffre (crée le fichier si absent)
+  rekey [fichier]         rechiffre vers la clé actuelle (ancienne clé avec PIN)
+
+  version                 affiche la version
+  help                    cette aide
+
+Exemples :
+  cd mon-projet && senv init && senv decode
+  senv decode ~/projets/api/.env.secure
+EOF
+}
+
+_senv_os() {
+  case "$(uname -s)" in
+    Darwin) echo macos ;;
+    MINGW*|MSYS*|CYGWIN*) echo windows ;;
+    *) echo linux ;;
+  esac
+}
+
+# Liste (sur stdout) les binaires requis absents du PATH.
+_senv_missing_deps() {
+  local c
+  for c in age age-plugin-yubikey vim; do
+    command -v "$c" >/dev/null 2>&1 || echo "$c"
+  done
+}
+
+_senv_check_deps() {
+  local c missing
+  missing=$(_senv_missing_deps)
+  [ -z "$missing" ] && return 0
+  for c in $missing; do
+    echo "senv: '$c' introuvable dans le PATH" >&2
+  done
+  _senv_install_hint
+  return 1
+}
+
+_senv_install_hint() {
+  case "$(_senv_os)" in
+    macos)
+      echo "      brew install age age-plugin-yubikey" >&2 ;;
+    windows)
+      echo "      winget install FiloSottile.age" >&2
+      echo "      age-plugin-yubikey : https://github.com/str4d/age-plugin-yubikey/releases" >&2
+      echo "      (placer age-plugin-yubikey.exe dans le PATH)" >&2 ;;
+    linux)
+      echo "      sudo apt install age pcscd   (ou dnf / pacman)" >&2
+      echo "      age-plugin-yubikey : paquet de la distribution, ou" >&2
+      echo "      https://github.com/str4d/age-plugin-yubikey/releases" >&2 ;;
+  esac
+}
+
+# Gestionnaire de paquets disponible pour ce système (vide si aucun).
+_senv_pkg_manager() {
+  local m
+  case "$(_senv_os)" in
+    macos)   m=brew ;;
+    windows) m=winget ;;
+    linux)
+      for m in apt-get dnf pacman zypper; do
+        command -v "$m" >/dev/null 2>&1 && { echo "$m"; return 0; }
+      done
+      return 1 ;;
+  esac
+  command -v "$m" >/dev/null 2>&1 && echo "$m"
+}
+
+# Paquet(s) fournissant un binaire pour un gestionnaire donné (vide si aucun).
+_senv_pkg_name() {
+  case "$1:$2" in
+    *:vim)                     ;; # fourni par le système (macOS, Git Bash, Linux)
+    winget:age)                echo FiloSottile.age ;;
+    winget:age-plugin-yubikey) ;; # absent de winget
+    brew:*)                    echo "$2" ;;
+    apt-get:age-plugin-yubikey|zypper:age-plugin-yubikey)
+                               echo "age-plugin-yubikey pcscd" ;;
+    dnf:age-plugin-yubikey)    echo "age-plugin-yubikey pcsc-lite" ;;
+    pacman:age-plugin-yubikey) echo "age-plugin-yubikey pcsclite" ;;
+    *:*)                       echo "$2" ;;
+  esac
+}
+
+# Propose d'installer les dépendances manquantes, puis revérifie.
+_senv_install_deps() {
+  local missing mgr c pkgs="" manual="" p ans
+  missing=$(_senv_missing_deps)
+  [ -z "$missing" ] && return 0
+
+  echo "senv: dépendances manquantes :" $missing >&2
+  mgr=$(_senv_pkg_manager)
+  if [ -z "$mgr" ]; then
+    case "$(_senv_os)" in
+      macos)   echo "senv: Homebrew introuvable : https://brew.sh" >&2 ;;
+      windows) echo "senv: winget introuvable (App Installer, Microsoft Store)" >&2 ;;
+      linux)   echo "senv: aucun gestionnaire de paquets reconnu" >&2 ;;
+    esac
+    _senv_check_deps
+    return 1
+  fi
+
+  for c in $missing; do
+    p=$(_senv_pkg_name "$mgr" "$c")
+    if [ -n "$p" ]; then pkgs="$pkgs $p"; else manual="$manual $c"; fi
+  done
+
+  if [ -n "$pkgs" ]; then
+    echo "senv: installation proposée via $mgr :$pkgs" >&2
+    printf 'senv: installer maintenant ? [O/n] ' >&2
+    read -r ans
+    case "$ans" in
+      n|N) echo "senv: installation ignorée" >&2 ;;
+      *)
+        case "$mgr" in
+          brew)    brew install $pkgs ;;
+          winget)
+            local rc=0
+            for p in $pkgs; do
+              winget install --id "$p" -e \
+                --accept-source-agreements --accept-package-agreements || rc=1
+            done
+            # winget ne met pas à jour le PATH du shell courant
+            if [ -n "${LOCALAPPDATA:-}" ]; then
+              PATH="$PATH:$(cygpath -u "$LOCALAPPDATA")/Microsoft/WinGet/Links"
+            fi
+            [ $rc -eq 0 ] ;;
+          apt-get) sudo apt-get install -y $pkgs ;;
+          dnf)     sudo dnf install -y $pkgs ;;
+          pacman)  sudo pacman -S --needed $pkgs ;;
+          zypper)  sudo zypper install -y $pkgs ;;
+        esac || echo "senv: l'installation via $mgr a échoué" >&2
+        case "$pkgs" in
+          *pcsc*) echo "senv: pensez à activer pcscd : sudo systemctl enable --now pcscd.socket" >&2 ;;
+        esac ;;
+    esac
+  fi
+
+  [ -n "$manual" ] && echo "senv: à installer manuellement :$manual" >&2
+  hash -r
+  _senv_check_deps
+}
+
+# Ajoute une ligne à un fichier si elle n'y figure pas déjà.
+_senv_add_line() {
+  local f=$1 pattern=$2 line=$3
+  if [ -f "$f" ] && grep -qF "$pattern" "$f"; then
+    echo "senv: $f déjà configuré" >&2
+    return 0
+  fi
+  printf '\n%s\n' "$line" >> "$f" && echo "senv: $f mis à jour" >&2
+}
+
+# Installation complète : fichier, ~/.bashrc, dépendances, clé.
+# Le fichier et ~/.bashrc sont installés en premier, quoi qu'il arrive
+# ensuite : un échec des dépendances ou de la YubiKey n'empêche pas
+# d'avoir la commande senv (setup, setup-key, register restent utilisables).
+_senv_setup() {
+  local cfg=$1 id=$2 rcp=$3 os dest ans rc=0
+  os=$(_senv_os)
+  dest="$cfg/senv.sh"
+  echo "senv: système détecté : $os" >&2
+
+  # 1. Fichier senv.sh : lien symbolique (Linux, macOS) ou copie (Windows,
+  #    où les liens demandent le mode développeur et que Git Bash copie de toute façon).
+  #    Copie en secours si le lien échoue.
+  mkdir -p "$cfg" || echo "senv: impossible de créer $cfg" >&2
+  if [ "$_SENV_SRC" = "$dest" ]; then
+    echo "senv: $dest déjà en place" >&2
+  elif [ "$os" != windows ] && ln -sfn "$_SENV_SRC" "$dest" 2>/dev/null; then
+    echo "senv: lien -> $dest -> $_SENV_SRC (suit les git pull)" >&2
+  elif rm -f "$dest" && cp -f "$_SENV_SRC" "$dest"; then
+    echo "senv: copie -> $dest (relancez 'senv setup' depuis le dépôt après un git pull)" >&2
+  else
+    echo "senv: échec de l'installation de $dest" >&2
+    rc=1
+  fi
+
+  # 2. ~/.bashrc (et ~/.bash_profile pour les shells de login : macOS, Git Bash)
+  _senv_add_line "$HOME/.bashrc" '.config/senv/senv.sh' \
+    '# senv
+[ -f "$HOME/.config/senv/senv.sh" ] && . "$HOME/.config/senv/senv.sh"'
+  if [ "$os" != linux ]; then
+    _senv_add_line "$HOME/.bash_profile" '.bashrc' \
+      '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"'
+  fi
+  if [ "$os" = macos ] && [ "${SHELL##*/}" != bash ]; then
+    echo "senv: votre shell de login est ${SHELL##*/} : lancez 'bash' ou 'chsh -s /bin/bash'" >&2
+  fi
+
+  # 3. Dépendances (installation proposée si besoin)
+  if ! _senv_install_deps; then
+    echo "senv: senv est installé, mais la clé n'est pas configurée." >&2
+    echo "      Installez les dépendances puis relancez 'senv setup'." >&2
+    return 1
+  fi
+
+  # 4. Clé YubiKey : réutiliser une clé age "toucher sans PIN" ou en créer une
+  if age-plugin-yubikey --list 2>/dev/null | _senv_touch_only | grep -q '^age1yubikey'; then
+    echo "senv: clé age (toucher, sans PIN) trouvée sur la YubiKey :" >&2
+    age-plugin-yubikey --list | _senv_touch_only >&2
+    printf 'senv: la réutiliser (o) ou en créer une nouvelle (n) ? [O/n] ' >&2
+    read -r ans
+    case "$ans" in
+      n|N) _senv_setup_key senv || rc=1 ;;
+    esac
+  else
+    echo "senv: aucune clé age 'toucher sans PIN' sur la YubiKey (est-elle branchée ?)" >&2
+    _senv_setup_key senv || rc=1
+  fi
+  [ $rc -eq 0 ] && { _senv_register "$cfg" "$id" "$rcp" || rc=1; }
+  if [ $rc -ne 0 ]; then
+    echo "senv: senv est installé, mais la clé n'est pas configurée." >&2
+    echo "      Branchez la YubiKey puis : 'senv setup-key' ou 'senv register'." >&2
+    return 1
+  fi
+
+  echo "senv: terminé. Ouvrez un nouveau terminal (ou '. ~/.bashrc')," >&2
+  echo "      puis 'senv init' (convertit .env) ou 'senv edit' dans le dossier d'un projet." >&2
+  echo "      Fichiers chiffrés avec une ancienne clé : 'senv rekey [fichier]'." >&2
+}
+
+# Crée une clé age dans un slot libre de la YubiKey. Le toucher est imposé
+# par la clé elle-même (touch policy always) et aucun PIN n'est demandé au
+# déchiffrement (pin policy never) : chaque age est un nouveau processus,
+# donc 'once' redemanderait le PIN à chaque lecture.
+_senv_setup_key() {
+  local name=$1 ans
+  echo "senv: clés age déjà présentes sur la YubiKey :" >&2
+  age-plugin-yubikey --list >&2 || return 1
+  printf "senv: créer une nouvelle clé '%s' (toucher obligatoire) ? [o/N] " "$name" >&2
+  read -r ans
+  case "$ans" in o|O|y|Y) ;; *) echo "senv: abandon" >&2; return 1 ;; esac
+  echo "senv: saisissez le PIN (création uniquement) puis touchez la YubiKey quand elle clignote..." >&2
+  age-plugin-yubikey --generate \
+    --name "$name" \
+    --touch-policy always \
+    --pin-policy never > /dev/null || {
+    echo "senv: échec de la création de la clé" >&2
+    echo "      Si l'erreur concerne la clé de gestion (management key, YubiKey 5.7+ en AES," >&2
+    echo "      non géré par age-plugin-yubikey) :" >&2
+    echo "      ykman piv access change-management-key -a TDES --generate --protect" >&2
+    echo "      puis relancez 'senv setup'." >&2
+    return 1
+  }
+}
+
+# Filtre la sortie de age-plugin-yubikey (--identity ou --list) : ne garde
+# que les clés "PIN policy: Never" + "Touch policy: Always". Chaque bloc est
+# fait de lignes de commentaire suivies de la ligne de clé.
+_senv_touch_only() {
+  awk '
+    /^#/ { blk = blk $0 "\n"; next }
+    /^[[:space:]]*$/ { next }
+    {
+      b = tolower(blk)
+      if (b ~ /pin policy: *never/ && b ~ /touch policy: *always/)
+        printf "%s%s\n\n", blk, $0
+      blk = ""
+    }'
+}
+
+# Sous-shell : umask local, pas d'effet sur le shell appelant.
+_senv_register() (
+  cfg=$1 id=$2 rcp=$3
+  umask 077
+  mkdir -p "$cfg" || exit 1
+  # L'identité ne contient pas de secret : seulement une référence
+  # (numéro de série + slot) vers la clé privée stockée dans la YubiKey.
+  # Seules les clés "toucher sans PIN" sont retenues, sinon age demanderait
+  # le PIN pour les anciennes clés.
+  all=$(age-plugin-yubikey --identity) || exit 1
+  ids=$(printf '%s\n' "$all" | _senv_touch_only)
+  if [ -z "$ids" ]; then
+    echo "senv: aucune clé 'touch policy: always' + 'PIN policy: never' sur la YubiKey." >&2
+    echo "      Créez-en une avec : senv setup-key" >&2
+    exit 1
+  fi
+  printf '%s\n' "$ids" > "$id" || exit 1
+  all=$(age-plugin-yubikey --list) || exit 1
+  printf '%s\n' "$all" | _senv_touch_only > "$rcp" || exit 1
+  grep -q '^age1yubikey' "$rcp" || { echo "senv: destinataire introuvable" >&2; exit 1; }
+  echo "senv: identité   -> $id"
+  echo "senv: destinataire -> $rcp"
+)
+
+# Vérifie que chaque ligne est vide, un commentaire ou 'export NOM=...'.
+# Travaille sur une chaine en mémoire (pas de here-string : bash peut
+# l'écrire dans un fichier temporaire).
+_senv_validate() {
+  local rest="$1"$'\n' l n=0 bad=0
+  local re_skip='^[[:space:]]*(#.*)?$'
+  local re_exp='^[[:space:]]*export[[:space:]]+[A-Za-z_][A-Za-z0-9_]*='
+  while [ -n "$rest" ]; do
+    l=${rest%%$'\n'*}
+    rest=${rest#*$'\n'}
+    n=$((n + 1))
+    if [[ $l =~ $re_skip ]] || [[ $l =~ $re_exp ]]; then
+      continue
+    fi
+    echo "senv: ligne $n invalide (attendu : export NOM=valeur)" >&2
+    bad=1
+  done
+  return $bad
+}
+
+# Chiffre un .env en clair. Les lignes 'NOM=valeur' reçoivent le préfixe
+# 'export ' attendu par decode. Le clair ne transite que par la mémoire et
+# un pipe ; le .env d'origine peut ensuite être effacé.
+_senv_import() (
+  src=$1 out=$2 rcp=$3
+  umask 077
+  [ -n "$out" ] || out="$(dirname "$src")/.env.secure"
+  [ -f "$src" ] || { echo "senv: $src introuvable" >&2; exit 1; }
+  [ -r "$rcp" ] || { echo "senv: $rcp absent, lancez 'senv register'" >&2; exit 1; }
+  if [ -e "$out" ]; then
+    printf 'senv: %s existe déjà, écraser ? [o/N] ' "$out" >&2
+    read -r ans
+    case "$ans" in o|O|y|Y) ;; *) echo "senv: abandon" >&2; exit 1 ;; esac
+  fi
+
+  p=$(tr -d '\r' < "$src" |
+    sed -E 's/^([[:space:]]*)([A-Za-z_][A-Za-z0-9_]*=)/\1export \2/') || exit 1
+  _senv_validate "$p" || { echo "senv: $src non chiffré, corrigez-le" >&2; exit 1; }
+
+  printf '%s\n' "$p" | age -R "$rcp" -o "$out.new" || {
+    rm -f "$out.new"; echo "senv: échec du chiffrement" >&2; exit 1
+  }
+  mv -f "$out.new" "$out" || exit 1
+  echo "senv: $src -> $out" >&2
+
+  printf 'senv: effacer %s (en clair) ? [o/N] ' "$src" >&2
+  read -r ans
+  case "$ans" in
+    o|O|y|Y) _senv_wipe "$src" && echo "senv: $src effacé" >&2 ;;
+    *) echo "senv: pensez à ne pas versionner $src (.gitignore)" >&2 ;;
+  esac
+)
+
+# Pas de sous-shell ici : les export doivent atteindre le shell courant.
+# Le clair ne transite que par un pipe (substitution de commande) et la mémoire.
+_senv_decode() {
+  local _senv_f=$1 _senv_id=$2 _senv_p
+  [ -f "$_senv_f" ] || { echo "senv: $_senv_f introuvable" >&2; return 1; }
+  [ -r "$_senv_id" ] || { echo "senv: $_senv_id absent, lancez 'senv register'" >&2; return 1; }
+
+  echo "senv: touchez la YubiKey..." >&2
+  _senv_p=$(age -d -i "$_senv_id" "$_senv_f") || {
+    echo "senv: échec du déchiffrement" >&2; return 1
+  }
+  _senv_p=${_senv_p//$'\r'/}
+
+  if ! _senv_validate "$_senv_p"; then
+    _senv_p=; return 1
+  fi
+  eval "$_senv_p"
+  _senv_p=
+  echo "senv: variables chargées" >&2
+}
+
+# Comme decode, sans sous-shell : les unset doivent atteindre le shell courant.
+# Déchiffre le fichier pour connaitre les noms, puis supprime ces variables.
+_senv_unset() {
+  local _senv_f=$1 _senv_id=$2 _senv_p _senv_l _senv_n=0
+  local _senv_re='^[[:space:]]*export[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)='
+  [ -f "$_senv_f" ] || { echo "senv: $_senv_f introuvable" >&2; return 1; }
+  [ -r "$_senv_id" ] || { echo "senv: $_senv_id absent, lancez 'senv register'" >&2; return 1; }
+
+  echo "senv: touchez la YubiKey..." >&2
+  _senv_p=$(age -d -i "$_senv_id" "$_senv_f") || {
+    echo "senv: échec du déchiffrement" >&2; return 1
+  }
+  _senv_p=${_senv_p//$'\r'/}
+
+  if ! _senv_validate "$_senv_p"; then
+    _senv_p=; return 1
+  fi
+  _senv_p=$_senv_p$'\n'
+  while [ -n "$_senv_p" ]; do
+    _senv_l=${_senv_p%%$'\n'*}
+    _senv_p=${_senv_p#*$'\n'}
+    if [[ $_senv_l =~ $_senv_re ]]; then
+      unset "${BASH_REMATCH[1]}"
+      _senv_n=$((_senv_n + 1))
+    fi
+  done
+  _senv_l=
+  echo "senv: $_senv_n variable(s) supprimée(s)" >&2
+}
+
+_senv_tmpdir() {
+  # Linux : /dev/shm est en RAM. Ailleurs : dossier temporaire utilisateur.
+  if [ "$(uname -s)" = Linux ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+    echo /dev/shm
+  else
+    local d="${TMPDIR:-/tmp}"
+    echo "${d%/}"
+  fi
+}
+
+_senv_wipe() {
+  [ -f "$1" ] || return 0
+  if command -v shred >/dev/null 2>&1; then
+    shred -u -z "$1" 2>/dev/null && return 0
+  fi
+  local sz
+  sz=$(wc -c < "$1")
+  dd if=/dev/zero of="$1" bs=1 count=$((sz)) conv=notrunc 2>/dev/null
+  rm -f "$1"
+}
+
+# Sous-shell : le trap EXIT supprime le temporaire quoi qu'il arrive
+# (fin normale, erreur, Ctrl-C), sans toucher aux traps du shell appelant.
+_senv_edit() (
+  f=$1 id=$2 rcp=$3
+  umask 077
+  [ -r "$rcp" ] || { echo "senv: $rcp absent, lancez 'senv register'" >&2; exit 1; }
+
+  tmp=$(mktemp "$(_senv_tmpdir)/senv.XXXXXXXX") || exit 1
+  trap '_senv_wipe "$tmp"' EXIT
+  trap 'exit 130' INT TERM HUP
+
+  if [ -f "$f" ]; then
+    [ -r "$id" ] || { echo "senv: $id absent, lancez 'senv register'" >&2; exit 1; }
+    echo "senv: touchez la YubiKey..." >&2
+    age -d -i "$id" "$f" > "$tmp" || { echo "senv: échec du déchiffrement" >&2; exit 1; }
+  fi
+  before=$(cksum < "$tmp")
+
+  while :; do
+    # -n : pas de swap, -i NONE : pas de viminfo, ni backup ni undo sur disque
+    vim -n -i NONE \
+      --cmd 'set noswapfile nobackup nowritebackup noundofile viminfo=' \
+      -c 'set filetype=sh' "$tmp" || exit 1
+    _senv_validate "$(tr -d '\r' < "$tmp")" && break
+    printf 'senv: rééditer (o) ou abandonner sans enregistrer (a) ? [o/a] ' >&2
+    read -r ans
+    case "$ans" in a|A) echo "senv: abandon" >&2; exit 1 ;; esac
+  done
+
+  if [ -f "$f" ] && [ "$(cksum < "$tmp")" = "$before" ]; then
+    echo "senv: aucun changement" >&2; exit 0
+  fi
+
+  age -R "$rcp" -o "$f.new" "$tmp" || { rm -f "$f.new"; echo "senv: échec du chiffrement" >&2; exit 1; }
+  [ -f "$f" ] && cp -f "$f" "$f.bak"
+  mv -f "$f.new" "$f" || exit 1
+  echo "senv: $f rechiffré (ancienne version : $f.bak)" >&2
+)
+
+# Rechiffre un fichier vers les destinataires actuels en le déchiffrant avec
+# toutes les clés de la YubiKey (y compris une ancienne clé avec PIN).
+# Le clair ne transite que par un pipe.
+_senv_rekey() (
+  f=$1 rcp=$2
+  umask 077
+  set -o pipefail
+  [ -f "$f" ] || { echo "senv: $f introuvable" >&2; exit 1; }
+  [ -r "$rcp" ] || { echo "senv: $rcp absent, lancez 'senv register'" >&2; exit 1; }
+
+  all=$(mktemp "$(_senv_tmpdir)/senv.XXXXXXXX") || exit 1
+  trap 'rm -f "$all" "$f.new"' EXIT
+  trap 'exit 130' INT TERM HUP
+  age-plugin-yubikey --identity > "$all" || exit 1
+
+  echo "senv: PIN éventuel (ancienne clé), puis touchez la YubiKey..." >&2
+  age -d -i "$all" "$f" | age -R "$rcp" -o "$f.new" || {
+    echo "senv: échec du rechiffrement" >&2; exit 1
+  }
+  cp -f "$f" "$f.bak"
+  mv -f "$f.new" "$f" || exit 1
+  echo "senv: $f rechiffré pour la clé sans PIN (ancienne version : $f.bak)" >&2
+)
+
+# Exécuté directement (bash senv.sh ...) plutôt que sourcé : utile pour setup.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  case "${1:-}" in
+    decode|unset)
+      echo "senv: $1 doit être lancé depuis le shell (fonction senv), pas en script" >&2
+      exit 1 ;;
+  esac
+  senv "$@"
+  exit $?
+fi

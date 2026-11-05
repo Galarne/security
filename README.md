@@ -18,7 +18,7 @@ git clone <repo> && cd <repo>
 bash senv/senv.sh setup
 ```
 
-`setup` checks the dependencies (`age`, `age-plugin-yubikey`, `vim`), creates or reuses an age key on the YubiKey (touch required, PIN once per session), installs `senv.sh` in `~/.config/senv/` (symlink, copy on Windows) and sources it from `~/.bashrc`.
+`setup` checks the dependencies (`age`, `age-plugin-yubikey`, `vim`) and offers to install the missing `age` tools (`brew` on macOS, `winget` on Windows, `apt-get` / `dnf` / `pacman` / `zypper` on Linux), creates or reuses an age key on the YubiKey (touch required, PIN once per session), installs `senv.sh` in `~/.config/senv/` (symlink, copy on Windows) and sources it from `~/.bashrc`.
 
 ### Usage
 
