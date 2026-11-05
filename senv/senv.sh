@@ -1,13 +1,14 @@
 # senv : .env chiffré avec age + YubiKey (age-plugin-yubikey)
-# Version 0.2
+# Version 0.3
 #
-# Compatible bash 3.2+ : Linux, macOS, Windows (Git Bash / MSYS2), WSL.
+# Compatible bash 3.2+ et zsh : Linux, macOS, Windows (Git Bash / MSYS2), WSL.
+# Autocomplétion des commandes et des fichiers en bash et en zsh.
 #
 # Installation complète après un git clone :
 #     bash senv.sh setup
 #
 # Commandes :
-#     senv setup              installation + ~/.bashrc + dépendances + clé YubiKey
+#     senv setup              installation + ~/.bashrc / ~/.zshrc + dépendances + clé YubiKey
 #     senv setup-key [nom]    crée la clé dans la YubiKey (toucher, sans PIN) puis register
 #     senv register           enregistre l'identité YubiKey et le destinataire age
 #     senv init [.env] [sortie]  chiffre un .env en clair vers .env.secure
@@ -26,12 +27,31 @@
 
 # Version affichée au début de chaque commande (permet de vérifier
 # que la mise à jour a bien été prise en compte).
-SENV_VERSION=0.2
+SENV_VERSION=0.3
+
+# Chemin de ce fichier et mode de chargement : sourcé (fonction senv dans le
+# shell) ou exécuté directement (bash senv.sh setup).
+# zsh : ${(%):-%x} donne le fichier en cours de lecture ; passé par eval
+# car cette syntaxe n'est pas valide en bash.
+if [ -n "${ZSH_VERSION:-}" ]; then
+  eval '_senv_self=${(%):-%x}'
+  case "${ZSH_EVAL_CONTEXT:-}" in *:file*) _senv_main= ;; *) _senv_main=1 ;; esac
+else
+  _senv_self=${BASH_SOURCE[0]}
+  if [ "$_senv_self" = "$0" ]; then _senv_main=1; else _senv_main=; fi
+fi
 
 # Chemin absolu de ce fichier, mémorisé au chargement (utilisé par setup).
-_SENV_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
+_SENV_SRC="$(cd "$(dirname "$_senv_self")" && pwd -P)/$(basename "$_senv_self")"
+unset _senv_self
+
+_SENV_CMDS="setup setup-key register init decode unset edit rekey version help"
 
 senv() {
+  # zsh : comportement sh (découpage des mots, trap EXIT des sous-shells,
+  # tableaux...) pour senv et toutes les fonctions qu'elle appelle.
+  # -L : options restaurées au retour ; les export de decode restent.
+  [ -n "${ZSH_VERSION:-}" ] && emulate -L sh
   local cfg="${SENV_DIR:-$HOME/.config/senv}"
   local file="${2:-.env.secure}"
   local id="$cfg/identity.txt"
@@ -65,7 +85,7 @@ _senv_usage() {
 usage: senv <commande> [arguments]
 
 Installation :
-  setup                   installation, ~/.bashrc, dépendances, clé YubiKey
+  setup                   installation, ~/.bashrc / ~/.zshrc, dépendances, clé YubiKey
   setup-key [nom]         crée une clé age sur la YubiKey (toucher, sans PIN)
   register                enregistre l'identité et le destinataire de la YubiKey
 
@@ -227,12 +247,12 @@ _senv_add_line() {
   printf '\n%s\n' "$line" >> "$f" && echo "senv: $f mis à jour" >&2
 }
 
-# Installation complète : fichier, ~/.bashrc, dépendances, clé.
-# Le fichier et ~/.bashrc sont installés en premier, quoi qu'il arrive
+# Installation complète : fichier, ~/.bashrc / ~/.zshrc, dépendances, clé.
+# Le fichier et les fichiers du shell sont installés en premier, quoi qu'il arrive
 # ensuite : un échec des dépendances ou de la YubiKey n'empêche pas
 # d'avoir la commande senv (setup, setup-key, register restent utilisables).
 _senv_setup() {
-  local cfg=$1 id=$2 rcp=$3 os dest ans rc=0
+  local cfg=$1 id=$2 rcp=$3 os dest ans rc=0 zrc line
   os=$(_senv_os)
   dest="$cfg/senv.sh"
   echo "senv: système détecté : $os" >&2
@@ -252,16 +272,19 @@ _senv_setup() {
     rc=1
   fi
 
-  # 2. ~/.bashrc (et ~/.bash_profile pour les shells de login : macOS, Git Bash)
-  _senv_add_line "$HOME/.bashrc" '.config/senv/senv.sh' \
-    '# senv
+  # 2. ~/.bashrc (et ~/.bash_profile pour les shells de login : macOS, Git Bash),
+  #    plus ~/.zshrc si zsh est utilisé (shell de login, shell courant ou
+  #    ~/.zshrc existant). Le même fichier senv.sh sert aux deux shells.
+  line='# senv
 [ -f "$HOME/.config/senv/senv.sh" ] && . "$HOME/.config/senv/senv.sh"'
+  _senv_add_line "$HOME/.bashrc" '.config/senv/senv.sh' "$line"
   if [ "$os" != linux ]; then
     _senv_add_line "$HOME/.bash_profile" '.bashrc' \
       '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"'
   fi
-  if [ "$os" = macos ] && [ "${SHELL##*/}" != bash ]; then
-    echo "senv: votre shell de login est ${SHELL##*/} : lancez 'bash' ou 'chsh -s /bin/bash'" >&2
+  zrc="${ZDOTDIR:-$HOME}/.zshrc"
+  if [ "${SHELL##*/}" = zsh ] || [ -n "${ZSH_VERSION:-}" ] || [ -f "$zrc" ]; then
+    _senv_add_line "$zrc" '.config/senv/senv.sh' "$line"
   fi
 
   # 3. Dépendances (installation proposée si besoin)
@@ -291,7 +314,7 @@ _senv_setup() {
     return 1
   fi
 
-  echo "senv: terminé. Ouvrez un nouveau terminal (ou '. ~/.bashrc')," >&2
+  echo "senv: terminé. Ouvrez un nouveau terminal (ou '. ~/.bashrc' / '. ~/.zshrc')," >&2
   echo "      puis 'senv init' (convertit .env) ou 'senv edit' dans le dossier d'un projet." >&2
   echo "      Fichiers chiffrés avec une ancienne clé : 'senv rekey [fichier]'." >&2
 }
@@ -438,7 +461,7 @@ _senv_decode() {
 # Déchiffre le fichier pour connaitre les noms, puis supprime ces variables.
 _senv_unset() {
   local _senv_f=$1 _senv_id=$2 _senv_p _senv_l _senv_n=0
-  local _senv_re='^[[:space:]]*export[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)='
+  local _senv_re='^[[:space:]]*export[[:space:]]'
   [ -f "$_senv_f" ] || { echo "senv: $_senv_f introuvable" >&2; return 1; }
   [ -r "$_senv_id" ] || { echo "senv: $_senv_id absent, lancez 'senv register'" >&2; return 1; }
 
@@ -455,8 +478,13 @@ _senv_unset() {
   while [ -n "$_senv_p" ]; do
     _senv_l=${_senv_p%%$'\n'*}
     _senv_p=${_senv_p#*$'\n'}
+    # Nom extrait sans BASH_REMATCH (absent de zsh) : la ligne est déjà
+    # validée, il suffit de retirer espaces, 'export' et '=valeur'.
     if [[ $_senv_l =~ $_senv_re ]]; then
-      unset "${BASH_REMATCH[1]}"
+      _senv_l=${_senv_l#"${_senv_l%%[![:space:]]*}"}
+      _senv_l=${_senv_l#export}
+      _senv_l=${_senv_l#"${_senv_l%%[![:space:]]*}"}
+      unset "${_senv_l%%=*}"
       _senv_n=$((_senv_n + 1))
     fi
   done
@@ -548,8 +576,71 @@ _senv_rekey() (
   echo "senv: $f rechiffré pour la clé sans PIN (ancienne version : $f.bak)" >&2
 )
 
+# Autocomplétion bash : commandes, puis fichiers (.env.secure et dossiers
+# en priorité pour decode, unset, edit, rekey).
+_senv_bash_complete() {
+  local cur=${COMP_WORDS[COMP_CWORD]} IFS=$' \t\n'
+  COMPREPLY=()
+  case "$COMP_CWORD:${COMP_WORDS[1]}" in
+    1:*)
+      COMPREPLY=($(compgen -W "$_SENV_CMDS" -- "$cur")) ;;
+    2:decode|2:unset|2:edit|2:rekey)
+      IFS=$'\n'
+      COMPREPLY=($(compgen -d -- "$cur"; compgen -f -X '!*.secure' -- "$cur"))
+      [ ${#COMPREPLY[@]} -eq 0 ] && COMPREPLY=($(compgen -f -- "$cur")) ;;
+    2:init|3:init)
+      IFS=$'\n'
+      COMPREPLY=($(compgen -f -- "$cur")) ;;
+  esac
+}
+
+# Autocomplétion zsh (compsys) : commandes avec description, puis fichiers.
+# _files essaie d'abord le motif, puis tous les fichiers si rien ne correspond.
+_senv_zsh_complete() {
+  local -a cmds
+  cmds=(
+    'setup:installation, shell, dépendances, clé YubiKey'
+    'setup-key:crée une clé age sur la YubiKey'
+    'register:enregistre l'\''identité et le destinataire'
+    'init:chiffre un .env en clair'
+    'decode:charge les variables dans le shell courant'
+    'unset:supprime ces variables du shell courant'
+    'edit:édite dans vim puis rechiffre'
+    'rekey:rechiffre vers la clé actuelle'
+    'version:affiche la version'
+    'help:aide'
+  )
+  if (( CURRENT == 2 )); then
+    _describe -t commands 'commande senv' cmds
+    return
+  fi
+  case "$words[2]" in
+    decode|unset|edit|rekey) (( CURRENT == 3 )) && _files -g '*.secure(D)' ;;
+    init) (( CURRENT <= 4 )) && _files ;;
+  esac
+}
+
+# Enregistrement de l'autocomplétion, seulement quand le fichier est sourcé.
+# zsh : si compinit n'est pas encore chargé (senv sourcé avant oh-my-zsh,
+# par exemple), enregistrement différé au premier prompt.
+if [ -z "$_senv_main" ]; then
+  if [ -n "${ZSH_VERSION:-}" ]; then
+    if (( ${+functions[compdef]} )); then
+      compdef _senv_zsh_complete senv
+    else
+      _senv_compdef() {
+        precmd_functions=(${precmd_functions:#_senv_compdef})
+        (( ${+functions[compdef]} )) && compdef _senv_zsh_complete senv
+      }
+      precmd_functions+=(_senv_compdef)
+    fi
+  elif [ -n "${BASH_VERSION:-}" ]; then
+    complete -o filenames -F _senv_bash_complete senv
+  fi
+fi
+
 # Exécuté directement (bash senv.sh ...) plutôt que sourcé : utile pour setup.
-if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+if [ -n "$_senv_main" ]; then
   case "${1:-}" in
     decode|unset)
       echo "senv: $1 doit être lancé depuis le shell (fonction senv), pas en script" >&2
