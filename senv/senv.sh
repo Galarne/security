@@ -1,5 +1,5 @@
 # senv : .env chiffré avec age + YubiKey (age-plugin-yubikey)
-# Version 0.3
+# Version 0.4
 #
 # Compatible bash 3.2+ et zsh : Linux, macOS, Windows (Git Bash / MSYS2), WSL.
 # Autocomplétion des commandes et des fichiers en bash et en zsh.
@@ -27,7 +27,7 @@
 
 # Version affichée au début de chaque commande (permet de vérifier
 # que la mise à jour a bien été prise en compte).
-SENV_VERSION=0.3
+SENV_VERSION=0.4
 
 # Chemin de ce fichier et mode de chargement : sourcé (fonction senv dans le
 # shell) ou exécuté directement (bash senv.sh setup).
@@ -383,13 +383,14 @@ _senv_register() (
   echo "senv: destinataire -> $rcp"
 )
 
-# Vérifie que chaque ligne est vide, un commentaire ou 'export NOM=...'.
+# Vérifie que chaque ligne est vide, un commentaire ou 'NOM=...',
+# avec ou sans préfixe 'export ' (comme un .env classique).
 # Travaille sur une chaine en mémoire (pas de here-string : bash peut
 # l'écrire dans un fichier temporaire).
 _senv_validate() {
   local rest="$1"$'\n' l n=0 bad=0
   local re_skip='^[[:space:]]*(#.*)?$'
-  local re_exp='^[[:space:]]*export[[:space:]]+[A-Za-z_][A-Za-z0-9_]*='
+  local re_exp='^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*='
   while [ -n "$rest" ]; do
     l=${rest%%$'\n'*}
     rest=${rest#*$'\n'}
@@ -397,15 +398,15 @@ _senv_validate() {
     if [[ $l =~ $re_skip ]] || [[ $l =~ $re_exp ]]; then
       continue
     fi
-    echo "senv: ligne $n invalide (attendu : export NOM=valeur)" >&2
+    echo "senv: ligne $n invalide (attendu : NOM=valeur ou export NOM=valeur)" >&2
     bad=1
   done
   return $bad
 }
 
-# Chiffre un .env en clair. Les lignes 'NOM=valeur' reçoivent le préfixe
-# 'export ' attendu par decode. Le clair ne transite que par la mémoire et
-# un pipe ; le .env d'origine peut ensuite être effacé.
+# Chiffre un .env en clair, tel quel (avec ou sans 'export '). Le clair ne
+# transite que par la mémoire et un pipe ; le .env d'origine peut ensuite
+# être effacé.
 _senv_import() (
   src=$1 out=$2 rcp=$3
   umask 077
@@ -418,8 +419,7 @@ _senv_import() (
     case "$ans" in o|O|y|Y) ;; *) echo "senv: abandon" >&2; exit 1 ;; esac
   fi
 
-  p=$(tr -d '\r' < "$src" |
-    sed -E 's/^([[:space:]]*)([A-Za-z_][A-Za-z0-9_]*=)/\1export \2/') || exit 1
+  p=$(tr -d '\r' < "$src") || exit 1
   _senv_validate "$p" || { echo "senv: $src non chiffré, corrigez-le" >&2; exit 1; }
 
   printf '%s\n' "$p" | age -R "$rcp" -o "$out.new" || {
@@ -452,16 +452,58 @@ _senv_decode() {
   if ! _senv_validate "$_senv_p"; then
     _senv_p=; return 1
   fi
-  eval "$_senv_p"
+  _senv_load "$_senv_p"
   _senv_p=
   echo "senv: variables chargées" >&2
+}
+
+# Réduit la ligne validée _senv_l (variable de l'appelant) à 'NOM=valeur' :
+# retire les espaces de tête et le préfixe 'export ' s'il est présent.
+# Le motif exige un espace après 'export' : 'exportFOO=1' reste intact.
+_senv_strip() {
+  _senv_l=${_senv_l#"${_senv_l%%[![:space:]]*}"}
+  case "$_senv_l" in
+    export[[:space:]]*)
+      _senv_l=${_senv_l#export}
+      _senv_l=${_senv_l#"${_senv_l%%[![:space:]]*}"}
+      ;;
+  esac
+}
+
+# Charge des lignes 'NOM=valeur' (ou 'export NOM=valeur') déjà validées, sans eval : la valeur
+# est prise littéralement (façon dotenv), jamais interprétée par le shell.
+# Ni glob, ni découpage sur les espaces, ni $(...) exécuté.
+#   NOM=a b c        -> "a b c" (commentaire ' # ...' en fin de ligne retiré)
+#   NOM="a # b"      -> "a # b" (entre guillemets : pris tel quel)
+#   NOM='a $b'       -> "a $b"
+_senv_load() {
+  local _senv_rest="$1"$'\n' _senv_l _senv_n _senv_v
+  local _senv_re='^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*='
+  while [ -n "$_senv_rest" ]; do
+    _senv_l=${_senv_rest%%$'\n'*}
+    _senv_rest=${_senv_rest#*$'\n'}
+    [[ $_senv_l =~ $_senv_re ]] || continue
+    _senv_strip
+    _senv_n=${_senv_l%%=*}
+    _senv_v=${_senv_l#*=}
+    case "$_senv_v" in
+      \"*) _senv_v=${_senv_v#\"}; _senv_v=${_senv_v%%\"*} ;;
+      \'*) _senv_v=${_senv_v#\'}; _senv_v=${_senv_v%%\'*} ;;
+      *)
+        _senv_v=${_senv_v%%[[:space:]]\#*}
+        while [[ $_senv_v == *[[:space:]] ]]; do _senv_v=${_senv_v%?}; done
+        ;;
+    esac
+    export "$_senv_n=$_senv_v"
+  done
+  _senv_l= _senv_v=
 }
 
 # Comme decode, sans sous-shell : les unset doivent atteindre le shell courant.
 # Déchiffre le fichier pour connaitre les noms, puis supprime ces variables.
 _senv_unset() {
   local _senv_f=$1 _senv_id=$2 _senv_p _senv_l _senv_n=0
-  local _senv_re='^[[:space:]]*export[[:space:]]'
+  local _senv_re='^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*='
   [ -f "$_senv_f" ] || { echo "senv: $_senv_f introuvable" >&2; return 1; }
   [ -r "$_senv_id" ] || { echo "senv: $_senv_id absent, lancez 'senv register'" >&2; return 1; }
 
@@ -481,9 +523,7 @@ _senv_unset() {
     # Nom extrait sans BASH_REMATCH (absent de zsh) : la ligne est déjà
     # validée, il suffit de retirer espaces, 'export' et '=valeur'.
     if [[ $_senv_l =~ $_senv_re ]]; then
-      _senv_l=${_senv_l#"${_senv_l%%[![:space:]]*}"}
-      _senv_l=${_senv_l#export}
-      _senv_l=${_senv_l#"${_senv_l%%[![:space:]]*}"}
+      _senv_strip
       unset "${_senv_l%%=*}"
       _senv_n=$((_senv_n + 1))
     fi
