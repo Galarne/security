@@ -1,0 +1,40 @@
+#!/bin/sh
+# Faux age pour les tests. "Chiffre" en rot13 (lettres et chiffres) précédé
+# d'un en-tête 'FAKE-AGE <destinataire>' ; ne déchiffre que si le fichier
+# d'identité contient l'identité correspondant à ce destinataire :
+#   age1yubikeytouch  <->  AGE-PLUGIN-YUBIKEY-1TOUCH
+# FAKE_AGE_FAIL=1       : échec immédiat
+# FAKE_AGE_FAIL=partial : écrit une sortie partielle puis échoue
+dec=0 key= out= in=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -d|--decrypt) dec=1 ;;
+    -i|-R) key=$2; shift ;;
+    -o) out=$2; shift ;;
+    -*) echo "age: option inconnue $1" >&2; exit 2 ;;
+    *) in=$1 ;;
+  esac
+  shift
+done
+[ -n "${FAKE_LOG:-}" ] && echo "age dec=$dec key=$key out=$out in=$in" >> "$FAKE_LOG/age.log"
+case ${FAKE_AGE_FAIL:-} in
+  partial) [ -n "$out" ] && echo partial > "$out"; echo "age: échec simulé" >&2; exit 1 ;;
+  ?*) echo "age: échec simulé" >&2; exit 1 ;;
+esac
+[ -r "$key" ] || { echo "age: $key illisible" >&2; exit 1; }
+rot() { tr 'A-Za-z0-9' 'N-ZA-Mn-za-m5-90-4'; }
+if [ $dec = 1 ]; then
+  [ -r "$in" ] || { echo "age: entrée illisible" >&2; exit 1; }
+  hdr=$(head -n 1 "$in")
+  case $hdr in "FAKE-AGE age1yubikey"*) ;; *) echo "age: pas un fichier age" >&2; exit 1 ;; esac
+  r=${hdr#FAKE-AGE age1yubikey}
+  idl="AGE-PLUGIN-YUBIKEY-1$(printf '%s' "$r" | tr a-z A-Z)"
+  grep -qx "$idl" "$key" || { echo "age: no identity matched any of the recipients" >&2; exit 1; }
+  if [ -n "$out" ]; then sed 1d "$in" | rot > "$out"; else sed 1d "$in" | rot; fi
+else
+  r=$(grep -m1 '^age1yubikey' "$key") || { echo "age: aucun destinataire" >&2; exit 1; }
+  if [ -n "$in" ]; then data=$(rot < "$in"; echo x); else data=$(rot; echo x); fi
+  data=${data%x}
+  if [ -n "$out" ]; then printf 'FAKE-AGE %s\n%s' "$r" "$data" > "$out"
+  else printf 'FAKE-AGE %s\n%s' "$r" "$data"; fi
+fi

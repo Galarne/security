@@ -1,0 +1,10 @@
+#!/bin/sh
+# Faux vim pour les tests : exécute $FAKE_VIM (code sh) avec $1 = fichier
+# édité, $2 = numéro de l'appel. Garde les arguments et le contenu vu.
+for f; do :; done
+[ -n "${FAKE_LOG:-}" ] || exit 1
+echo "vim $*" >> "$FAKE_LOG/vim.log"
+n=$(( $(cat "$FAKE_LOG/vim.count" 2>/dev/null || echo 0) + 1 ))
+echo $n > "$FAKE_LOG/vim.count"
+cp "$f" "$FAKE_LOG/vim.seen.$n"
+sh -c "${FAKE_VIM:-:}" vim "$f" "$n"

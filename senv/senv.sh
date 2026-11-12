@@ -1,5 +1,5 @@
 # senv : .env chiffré avec age + YubiKey (age-plugin-yubikey)
-# Version 0.4
+# Version 0.5
 #
 # Compatible bash 3.2+ et zsh : Linux, macOS, Windows (Git Bash / MSYS2), WSL.
 # Autocomplétion des commandes et des fichiers en bash et en zsh.
@@ -12,7 +12,9 @@
 #     senv setup-key [nom]    crée la clé dans la YubiKey (toucher, sans PIN) puis register
 #     senv register           enregistre l'identité YubiKey et le destinataire age
 #     senv init [.env] [sortie]  chiffre un .env en clair vers .env.secure
-#     senv decode [fichier]   déchiffre et charge les variables dans le shell courant
+#     senv decode [fichier] [sortie]  déchiffre .env.secure vers un .env en clair
+#     senv load   [fichier]   déchiffre et charge les variables dans le shell courant
+#     senv set    [fichier]   alias de load
 #     senv unset  [fichier]   déchiffre et supprime ces variables du shell courant
 #     senv edit   [fichier]   déchiffre, ouvre dans vim, rechiffre
 #     senv rekey  [fichier]   rechiffre vers la clé actuelle (migration d'une ancienne clé)
@@ -27,7 +29,7 @@
 
 # Version affichée au début de chaque commande (permet de vérifier
 # que la mise à jour a bien été prise en compte).
-SENV_VERSION=0.4
+SENV_VERSION=0.5
 
 # Chemin de ce fichier et mode de chargement : sourcé (fonction senv dans le
 # shell) ou exécuté directement (bash senv.sh setup).
@@ -45,12 +47,12 @@ fi
 _SENV_SRC="$(cd "$(dirname "$_senv_self")" && pwd -P)/$(basename "$_senv_self")"
 unset _senv_self
 
-_SENV_CMDS="setup setup-key register init decode unset edit rekey version help"
+_SENV_CMDS="setup setup-key register init decode load set unset edit rekey version help"
 
 senv() {
   # zsh : comportement sh (découpage des mots, trap EXIT des sous-shells,
   # tableaux...) pour senv et toutes les fonctions qu'elle appelle.
-  # -L : options restaurées au retour ; les export de decode restent.
+  # -L : options restaurées au retour ; les export de load restent.
   [ -n "${ZSH_VERSION:-}" ] && emulate -L sh
   local cfg="${SENV_DIR:-$HOME/.config/senv}"
   local file="${2:-.env.secure}"
@@ -63,7 +65,7 @@ senv() {
     version|-v|--version) return 0 ;;
     setup) _senv_setup "$cfg" "$id" "$rcp"; return ;;
     ""|help|-h|--help) _senv_usage; return 0 ;;
-    setup-key|register|init|decode|unset|edit|rekey) ;;
+    setup-key|register|init|decode|load|set|unset|edit|rekey) ;;
     *) echo "senv: commande inconnue : $1" >&2; _senv_usage; return 2 ;;
   esac
 
@@ -73,7 +75,8 @@ senv() {
     setup-key) _senv_setup_key "${2:-senv}" && _senv_register "$cfg" "$id" "$rcp" ;;
     register)  _senv_register "$cfg" "$id" "$rcp" ;;
     init)      _senv_import "${2:-.env}" "${3:-}" "$rcp" ;;
-    decode)    _senv_decode "$file" "$id" ;;
+    decode)    _senv_decode "$file" "${3:-}" "$id" ;;
+    load|set)  _senv_set "$file" "$id" ;;
     unset)     _senv_unset "$file" "$id" ;;
     edit)      _senv_edit "$file" "$id" "$rcp" ;;
     rekey)     _senv_rekey "$file" "$rcp" ;;
@@ -92,7 +95,11 @@ Installation :
 Fichiers (par défaut ./.env.secure dans le dossier courant) :
   init [.env] [sortie]    chiffre un .env en clair (défaut ./.env)
                           vers sortie (défaut : .env.secure à côté du .env)
-  decode [fichier]        charge les variables dans le shell courant
+  decode [fichier] [sortie]
+                          déchiffre vers un .env en clair
+                          (défaut : .env à côté du fichier chiffré)
+  load [fichier]          charge les variables dans le shell courant
+  set [fichier]           alias de load
   unset [fichier]         supprime ces variables du shell courant
   edit [fichier]          édite dans vim puis rechiffre (crée le fichier si absent)
   rekey [fichier]         rechiffre vers la clé actuelle (ancienne clé avec PIN)
@@ -101,8 +108,9 @@ Fichiers (par défaut ./.env.secure dans le dossier courant) :
   help                    cette aide
 
 Exemples :
-  cd mon-projet && senv init && senv decode
-  senv decode ~/projets/api/.env.secure
+  cd mon-projet && senv init && senv load
+  senv load ~/projets/api/.env.secure
+  senv decode            # ./.env.secure -> ./.env (en clair)
 EOF
 }
 
@@ -436,9 +444,33 @@ _senv_import() (
   esac
 )
 
-# Pas de sous-shell ici : les export doivent atteindre le shell courant.
+# Déchiffre un .env.secure vers un .env en clair (inverse de init).
+# Sous-shell : umask et traps locaux. Écriture dans un .new puis mv,
+# le .new est supprimé en cas d'échec ou d'interruption.
+_senv_decode() (
+  f=$1 out=$2 id=$3
+  umask 077
+  [ -n "$out" ] || out="$(dirname "$f")/.env"
+  [ -f "$f" ] || { echo "senv: $f introuvable" >&2; exit 1; }
+  [ -r "$id" ] || { echo "senv: $id absent, lancez 'senv register'" >&2; exit 1; }
+  if [ -e "$out" ]; then
+    printf 'senv: %s existe déjà, écraser ? [o/N] ' "$out" >&2
+    read -r ans
+    case "$ans" in o|O|y|Y) ;; *) echo "senv: abandon" >&2; exit 1 ;; esac
+  fi
+
+  trap 'rm -f "$out.new"' EXIT
+  trap 'exit 130' INT TERM HUP
+  echo "senv: touchez la YubiKey..." >&2
+  age -d -i "$id" -o "$out.new" "$f" || { echo "senv: échec du déchiffrement" >&2; exit 1; }
+  mv -f "$out.new" "$out" || exit 1
+  echo "senv: $f -> $out (en clair)" >&2
+  echo "senv: pensez à ne pas versionner $out (.gitignore) ; 'senv init' pour rechiffrer" >&2
+)
+
+# load / set. Pas de sous-shell ici : les export doivent atteindre le shell courant.
 # Le clair ne transite que par un pipe (substitution de commande) et la mémoire.
-_senv_decode() {
+_senv_set() {
   local _senv_f=$1 _senv_id=$2 _senv_p
   [ -f "$_senv_f" ] || { echo "senv: $_senv_f introuvable" >&2; return 1; }
   [ -r "$_senv_id" ] || { echo "senv: $_senv_id absent, lancez 'senv register'" >&2; return 1; }
@@ -470,12 +502,17 @@ _senv_strip() {
   esac
 }
 
-# Charge des lignes 'NOM=valeur' (ou 'export NOM=valeur') déjà validées, sans eval : la valeur
-# est prise littéralement (façon dotenv), jamais interprétée par le shell.
-# Ni glob, ni découpage sur les espaces, ni $(...) exécuté.
+# Charge des lignes 'NOM=valeur' (ou 'export NOM=valeur') déjà validées, façon
+# dotenv : la valeur n'est jamais exécutée par le shell. Ni glob, ni découpage
+# sur les espaces, ni $(...) ou `...` exécuté. Seules les références $NOM et
+# ${NOM} sont remplacées (sans guillemets ou entre "..."), par une variable
+# du shell ou définie plus haut dans le fichier.
 #   NOM=a b c        -> "a b c" (commentaire ' # ...' en fin de ligne retiré)
 #   NOM="a # b"      -> "a # b" (entre guillemets : pris tel quel)
-#   NOM='a $b'       -> "a $b"
+#   NOM=$USER        -> valeur de USER (vide si non définie)
+#   NOM="${A}_x"     -> valeur de A suivie de _x
+#   NOM='a $b'       -> "a $b" (entre apostrophes : aucune substitution)
+#   NOM="\$b"        -> "$b"
 _senv_load() {
   local _senv_rest="$1"$'\n' _senv_l _senv_n _senv_v
   local _senv_re='^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*='
@@ -487,11 +524,12 @@ _senv_load() {
     _senv_n=${_senv_l%%=*}
     _senv_v=${_senv_l#*=}
     case "$_senv_v" in
-      \"*) _senv_v=${_senv_v#\"}; _senv_v=${_senv_v%%\"*} ;;
+      \"*) _senv_v=${_senv_v#\"}; _senv_v=${_senv_v%%\"*}; _senv_expand ;;
       \'*) _senv_v=${_senv_v#\'}; _senv_v=${_senv_v%%\'*} ;;
       *)
         _senv_v=${_senv_v%%[[:space:]]\#*}
         while [[ $_senv_v == *[[:space:]] ]]; do _senv_v=${_senv_v%?}; done
+        _senv_expand
         ;;
     esac
     export "$_senv_n=$_senv_v"
@@ -499,7 +537,46 @@ _senv_load() {
   _senv_l= _senv_v=
 }
 
-# Comme decode, sans sous-shell : les unset doivent atteindre le shell courant.
+# Remplace dans _senv_v (variable de l'appelant) les références $NOM et
+# ${NOM} par la valeur de la variable ; '\$' donne un '$' littéral. Tout
+# autre '$' ($(...), $1, ${...} mal formé...) reste tel quel.
+# Le seul eval lit une variable dont le nom est vérifié avant
+# ([A-Za-z_][A-Za-z0-9_]*) : rien d'autre ne peut être exécuté.
+_senv_expand() {
+  local _senv_s=$_senv_v _senv_o= _senv_pre _senv_x _senv_in
+  while :; do
+    case "$_senv_s" in *'$'*) ;; *) break ;; esac
+    _senv_pre=${_senv_s%%\$*}
+    _senv_s=${_senv_s#*\$}
+    case "$_senv_pre" in
+      *\\) _senv_o=$_senv_o${_senv_pre%?}'$'; continue ;;
+    esac
+    _senv_o=$_senv_o$_senv_pre
+    _senv_x=
+    case "$_senv_s" in
+      \{*\}*)
+        _senv_in=${_senv_s#?}
+        _senv_x=${_senv_in%%\}*}
+        case "$_senv_x" in
+          [A-Za-z_]*) case "$_senv_x" in *[!A-Za-z0-9_]*) _senv_x= ;; esac ;;
+          *) _senv_x= ;;
+        esac
+        [ -n "$_senv_x" ] && _senv_s=${_senv_in#*\}} ;;
+      [A-Za-z_]*)
+        _senv_x=${_senv_s%%[!A-Za-z0-9_]*}
+        _senv_s=${_senv_s#"$_senv_x"} ;;
+    esac
+    if [ -n "$_senv_x" ]; then
+      eval "_senv_x=\${$_senv_x-}"
+      _senv_o=$_senv_o$_senv_x
+    else
+      _senv_o=$_senv_o'$'
+    fi
+  done
+  _senv_v=$_senv_o$_senv_s
+}
+
+# Comme load, sans sous-shell : les unset doivent atteindre le shell courant.
 # Déchiffre le fichier pour connaitre les noms, puis supprime ces variables.
 _senv_unset() {
   local _senv_f=$1 _senv_id=$2 _senv_p _senv_l _senv_n=0
@@ -617,18 +694,18 @@ _senv_rekey() (
 )
 
 # Autocomplétion bash : commandes, puis fichiers (.env.secure et dossiers
-# en priorité pour decode, unset, edit, rekey).
+# en priorité pour decode, load, set, unset, edit, rekey).
 _senv_bash_complete() {
   local cur=${COMP_WORDS[COMP_CWORD]} IFS=$' \t\n'
   COMPREPLY=()
   case "$COMP_CWORD:${COMP_WORDS[1]}" in
     1:*)
       COMPREPLY=($(compgen -W "$_SENV_CMDS" -- "$cur")) ;;
-    2:decode|2:unset|2:edit|2:rekey)
+    2:decode|2:load|2:set|2:unset|2:edit|2:rekey)
       IFS=$'\n'
       COMPREPLY=($(compgen -d -- "$cur"; compgen -f -X '!*.secure' -- "$cur"))
       [ ${#COMPREPLY[@]} -eq 0 ] && COMPREPLY=($(compgen -f -- "$cur")) ;;
-    2:init|3:init)
+    2:init|3:init|3:decode)
       IFS=$'\n'
       COMPREPLY=($(compgen -f -- "$cur")) ;;
   esac
@@ -643,7 +720,9 @@ _senv_zsh_complete() {
     'setup-key:crée une clé age sur la YubiKey'
     'register:enregistre l'\''identité et le destinataire'
     'init:chiffre un .env en clair'
-    'decode:charge les variables dans le shell courant'
+    'decode:déchiffre vers un .env en clair'
+    'load:charge les variables dans le shell courant'
+    'set:charge les variables dans le shell courant (alias de load)'
     'unset:supprime ces variables du shell courant'
     'edit:édite dans vim puis rechiffre'
     'rekey:rechiffre vers la clé actuelle'
@@ -655,7 +734,10 @@ _senv_zsh_complete() {
     return
   fi
   case "$words[2]" in
-    decode|unset|edit|rekey) (( CURRENT == 3 )) && _files -g '*.secure(D)' ;;
+    load|set|unset|edit|rekey) (( CURRENT == 3 )) && _files -g '*.secure(D)' ;;
+    decode)
+      if (( CURRENT == 3 )); then _files -g '*.secure(D)'
+      elif (( CURRENT == 4 )); then _files; fi ;;
     init) (( CURRENT <= 4 )) && _files ;;
   esac
 }
@@ -682,7 +764,7 @@ fi
 # Exécuté directement (bash senv.sh ...) plutôt que sourcé : utile pour setup.
 if [ -n "$_senv_main" ]; then
   case "${1:-}" in
-    decode|unset)
+    load|set|unset)
       echo "senv: $1 doit être lancé depuis le shell (fonction senv), pas en script" >&2
       exit 1 ;;
   esac
