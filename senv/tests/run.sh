@@ -559,7 +559,7 @@ t_edit_invalid_abort() {
   prep_keys
   mk_secure "$W/.env.secure" $'A=1\n'
   cp "$W/.env.secure" "$T/orig"
-  IN=$'a\n'
+  IN=$'n\n'
   sx FAKE_VIM='printf "pas valide\n" > "$1"' 'senv edit'
   assert_rc 1
   assert_has "$ERR" "ligne 1 invalide"
@@ -576,6 +576,84 @@ t_edit_invalid_retry() {
   assert_eq "$(cat "$T/log/vim.count")" "2" "vim relancé"
   assert_eq "$(cat "$T/log/vim.seen.2")" "pas valide" "réédition du même contenu"
   assert_eq "$(dec_secure "$W/.env.secure")" "A=3" "contenu final"
+}
+
+t_edit_load() {
+  prep_keys
+  mk_secure "$W/.env.secure" $'A=1\n'
+  IN=$'oui\n'
+  sx FAKE_VIM='printf "export A=2\nB=\"x y\"\n" > "$1"' 'senv edit; echo "rc=$? A=$A B=$B"'
+  assert_eq "$OUT" "rc=0 A=2 B=x y" "variables chargées après edit (réponse oui)"
+  assert_eq "$(dec_secure "$W/.env.secure")" $'export A=2\nB="x y"' "fichier rechiffré"
+  assert_eq "$(grep -c 'dec=1' "$T/log/age.log")" "1" "un seul déchiffrement (un seul toucher)"
+  assert_not_has "$(cat "$T/log/vim.log")" "rc=" "sortie de vim non capturée"
+}
+t_edit_load_no() {
+  prep_keys
+  mk_secure "$W/.env.secure" $'A=1\n'
+  IN=$'Non\n'
+  sx FAKE_VIM='printf "A=2\n" > "$1"' 'senv edit; echo "rc=$? A=${A-absent}"'
+  assert_eq "$OUT" "rc=0 A=absent" "rien chargé (réponse Non)"
+  assert_eq "$(dec_secure "$W/.env.secure")" "A=2" "fichier rechiffré quand même"
+}
+t_edit_load_unchanged() {
+  prep_keys
+  mk_secure "$W/.env.secure" $'A=1\n'
+  IN=$'\n'
+  sx 'senv edit; echo "A=$A"'
+  assert_has "$ERR" "aucun changement"
+  assert_eq "$OUT" "A=1" "chargement proposé même sans changement (défaut oui)"
+}
+t_edit_load_abort() {
+  prep_keys
+  mk_secure "$W/.env.secure" $'A=1\n'
+  IN=$'n\n'
+  sx FAKE_VIM='printf "pas valide\n" > "$1"' 'senv edit; echo "rc=$? A=${A-absent}"'
+  assert_eq "$OUT" "rc=1 A=absent" "rien chargé après abandon"
+  assert_not_has "$ERR" "charger les variables" "chargement non proposé"
+}
+t_edit_script_no_load() {
+  prep_keys
+  mk_secure "$W/.env.secure" $'A=1\n'
+  sxs edit
+  assert_rc 0
+  assert_not_has "$ERR" "charger les variables" "pas de chargement proposé en script"
+}
+
+t_ask_answers() {
+  local a
+  for a in o O oui OUI Oui y yes ' oui '; do
+    IN="$a"$'\n'
+    sx '_senv_ask "q ?" n && echo oui || echo non'
+    assert_eq "$OUT" "oui" "réponse [$a] = oui"
+  done
+  for a in n N non NON no; do
+    IN="$a"$'\n'
+    sx '_senv_ask "q ?" o && echo oui || echo non'
+    assert_eq "$OUT" "non" "réponse [$a] = non"
+  done
+  IN=$'peut-etre\noui\n'
+  sx '_senv_ask "q ?" n && echo oui || echo non'
+  assert_eq "$OUT" "oui" "réponse inconnue redemandée"
+  assert_has "$ERR" "réponse non comprise" "réponse inconnue signalée"
+  IN=$'\n'
+  sx '_senv_ask "q ?" o && echo oui || echo non'
+  assert_eq "$OUT" "oui" "Entrée = défaut"
+  assert_has "$ERR" "q ? [O/n]" "défaut affiché"
+  IN=
+  sx '_senv_ask "q ?" o n && echo oui || echo non'
+  assert_eq "$OUT" "non" "fin d'entrée = réponse prévue"
+}
+
+t_init_wipe_oui() {
+  prep_keys
+  printf 'A=1\n' > "$W/.env"
+  echo OLD > "$W/.env.secure"
+  IN=$'oui\nOui\n'
+  sx 'senv init'
+  assert_rc 0
+  assert_eq "$(dec_secure "$W/.env.secure")" "A=1" "écrasé (réponse oui)"
+  assert_nofile "$W/.env" ".env effacé (réponse Oui)"
 }
 
 t_edit_encrypt_fail() {

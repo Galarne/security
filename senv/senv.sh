@@ -1,5 +1,5 @@
 # senv : .env chiffré avec age + YubiKey (age-plugin-yubikey)
-# Version 0.5
+# Version 0.6
 #
 # Compatible bash 3.2+ et zsh : Linux, macOS, Windows (Git Bash / MSYS2), WSL.
 # Autocomplétion des commandes et des fichiers en bash et en zsh.
@@ -16,7 +16,7 @@
 #     senv load   [fichier]   déchiffre et charge les variables dans le shell courant
 #     senv set    [fichier]   alias de load
 #     senv unset  [fichier]   déchiffre et supprime ces variables du shell courant
-#     senv edit   [fichier]   déchiffre, ouvre dans vim, rechiffre
+#     senv edit   [fichier]   déchiffre, ouvre dans vim, rechiffre, propose de charger
 #     senv rekey  [fichier]   rechiffre vers la clé actuelle (migration d'une ancienne clé)
 #     senv version            affiche la version
 #     senv help               aide
@@ -29,7 +29,7 @@
 
 # Version affichée au début de chaque commande (permet de vérifier
 # que la mise à jour a bien été prise en compte).
-SENV_VERSION=0.5
+SENV_VERSION=0.6
 
 # Chemin de ce fichier et mode de chargement : sourcé (fonction senv dans le
 # shell) ou exécuté directement (bash senv.sh setup).
@@ -53,7 +53,10 @@ senv() {
   # zsh : comportement sh (découpage des mots, trap EXIT des sous-shells,
   # tableaux...) pour senv et toutes les fonctions qu'elle appelle.
   # -L : options restaurées au retour ; les export de load restent.
-  [ -n "${ZSH_VERSION:-}" ] && emulate -L sh
+  # +m : sans job control, un pipeline lancé dans un sous-shell ( ... )
+  # (init : printf | age) prend le terminal et zsh ne le rend pas au
+  # sous-shell : le read suivant (_senv_ask) échouait aussitôt.
+  [ -n "${ZSH_VERSION:-}" ] && { emulate -L sh; set +m; }
   local cfg="${SENV_DIR:-$HOME/.config/senv}"
   local file="${2:-.env.secure}"
   local id="$cfg/identity.txt"
@@ -78,7 +81,7 @@ senv() {
     decode)    _senv_decode "$file" "${3:-}" "$id" ;;
     load|set)  _senv_set "$file" "$id" ;;
     unset)     _senv_unset "$file" "$id" ;;
-    edit)      _senv_edit "$file" "$id" "$rcp" ;;
+    edit)      _senv_edit_load "$file" "$id" "$rcp" ;;
     rekey)     _senv_rekey "$file" "$rcp" ;;
   esac
 }
@@ -102,6 +105,7 @@ Fichiers (par défaut ./.env.secure dans le dossier courant) :
   set [fichier]           alias de load
   unset [fichier]         supprime ces variables du shell courant
   edit [fichier]          édite dans vim puis rechiffre (crée le fichier si absent)
+                          et propose de charger les variables (un seul toucher)
   rekey [fichier]         rechiffre vers la clé actuelle (ancienne clé avec PIN)
 
   version                 affiche la version
@@ -120,6 +124,30 @@ _senv_os() {
     MINGW*|MSYS*|CYGWIN*) echo windows ;;
     *) echo linux ;;
   esac
+}
+
+# Question oui/non : affiche "senv: $1 [O/n]" (ou [o/N]) sur stderr et lit
+# la réponse sur l'entrée standard. Accepte o, oui, y, yes, n, non, no, en
+# majuscules ou minuscules ; Entrée seule donne la réponse par défaut
+# ($2 : o ou n). Toute autre réponse est redemandée. En fin d'entrée :
+# réponse $3 (défaut : $2), pour ne pas boucler sans fin.
+# Retour : 0 pour oui, 1 pour non.
+_senv_ask() {
+  local q=$1 def=$2 eofans=${3:-$2} hint='[o/N]' ans eof
+  [ "$def" = o ] && hint='[O/n]'
+  while :; do
+    printf 'senv: %s %s ' "$q" "$hint" >&2
+    eof=
+    read -r ans || { eof=1; echo >&2; }
+    ans=${ans//[[:space:]]/}
+    [ -z "$ans" ] && ans=$def
+    [ -n "$eof" ] && ans=$eofans
+    case "$ans" in
+      [oOyY]|[oO][uU][iI]|[yY][eE][sS]) return 0 ;;
+      [nN]|[nN][oO][nN]|[nN][oO]) return 1 ;;
+    esac
+    echo "senv: réponse non comprise : '$ans' (o/oui ou n/non)" >&2
+  done
 }
 
 # Liste (sur stdout) les binaires requis absents du PATH.
@@ -188,7 +216,7 @@ _senv_pkg_name() {
 
 # Propose d'installer les dépendances manquantes, puis revérifie.
 _senv_install_deps() {
-  local missing mgr c pkgs="" manual="" p ans
+  local missing mgr c pkgs="" manual="" p
   missing=$(_senv_missing_deps)
   [ -z "$missing" ] && return 0
 
@@ -211,11 +239,9 @@ _senv_install_deps() {
 
   if [ -n "$pkgs" ]; then
     echo "senv: installation proposée via $mgr :$pkgs" >&2
-    printf 'senv: installer maintenant ? [O/n] ' >&2
-    read -r ans
-    case "$ans" in
-      n|N) echo "senv: installation ignorée" >&2 ;;
-      *)
+    if ! _senv_ask "installer maintenant ?" o; then
+      echo "senv: installation ignorée" >&2
+    else
         case "$mgr" in
           brew)    brew install $pkgs ;;
           winget)
@@ -236,8 +262,8 @@ _senv_install_deps() {
         esac || echo "senv: l'installation via $mgr a échoué" >&2
         case "$pkgs" in
           *pcsc*) echo "senv: pensez à activer pcscd : sudo systemctl enable --now pcscd.socket" >&2 ;;
-        esac ;;
-    esac
+        esac
+    fi
   fi
 
   [ -n "$manual" ] && echo "senv: à installer manuellement :$manual" >&2
@@ -260,7 +286,7 @@ _senv_add_line() {
 # ensuite : un échec des dépendances ou de la YubiKey n'empêche pas
 # d'avoir la commande senv (setup, setup-key, register restent utilisables).
 _senv_setup() {
-  local cfg=$1 id=$2 rcp=$3 os dest ans rc=0 zrc line
+  local cfg=$1 id=$2 rcp=$3 os dest rc=0 zrc line
   os=$(_senv_os)
   dest="$cfg/senv.sh"
   echo "senv: système détecté : $os" >&2
@@ -306,11 +332,8 @@ _senv_setup() {
   if age-plugin-yubikey --list 2>/dev/null | _senv_touch_only | grep -q '^age1yubikey'; then
     echo "senv: clé age (toucher, sans PIN) trouvée sur la YubiKey :" >&2
     age-plugin-yubikey --list | _senv_touch_only >&2
-    printf 'senv: la réutiliser (o) ou en créer une nouvelle (n) ? [O/n] ' >&2
-    read -r ans
-    case "$ans" in
-      n|N) _senv_setup_key senv || rc=1 ;;
-    esac
+    _senv_ask "la réutiliser (o) ou en créer une nouvelle (n) ?" o ||
+      { _senv_setup_key senv || rc=1; }
   else
     echo "senv: aucune clé age 'toucher sans PIN' sur la YubiKey (est-elle branchée ?)" >&2
     _senv_setup_key senv || rc=1
@@ -332,12 +355,11 @@ _senv_setup() {
 # déchiffrement (pin policy never) : chaque age est un nouveau processus,
 # donc 'once' redemanderait le PIN à chaque lecture.
 _senv_setup_key() {
-  local name=$1 ans
+  local name=$1
   echo "senv: clés age déjà présentes sur la YubiKey :" >&2
   age-plugin-yubikey --list >&2 || return 1
-  printf "senv: créer une nouvelle clé '%s' (toucher obligatoire) ? [o/N] " "$name" >&2
-  read -r ans
-  case "$ans" in o|O|y|Y) ;; *) echo "senv: abandon" >&2; return 1 ;; esac
+  _senv_ask "créer une nouvelle clé '$name' (toucher obligatoire) ?" n ||
+    { echo "senv: abandon" >&2; return 1; }
   echo "senv: saisissez le PIN (création uniquement) puis touchez la YubiKey quand elle clignote..." >&2
   age-plugin-yubikey --generate \
     --name "$name" \
@@ -422,9 +444,7 @@ _senv_import() (
   [ -f "$src" ] || { echo "senv: $src introuvable" >&2; exit 1; }
   [ -r "$rcp" ] || { echo "senv: $rcp absent, lancez 'senv register'" >&2; exit 1; }
   if [ -e "$out" ]; then
-    printf 'senv: %s existe déjà, écraser ? [o/N] ' "$out" >&2
-    read -r ans
-    case "$ans" in o|O|y|Y) ;; *) echo "senv: abandon" >&2; exit 1 ;; esac
+    _senv_ask "$out existe déjà, écraser ?" n || { echo "senv: abandon" >&2; exit 1; }
   fi
 
   p=$(tr -d '\r' < "$src") || exit 1
@@ -436,12 +456,11 @@ _senv_import() (
   mv -f "$out.new" "$out" || exit 1
   echo "senv: $src -> $out" >&2
 
-  printf 'senv: effacer %s (en clair) ? [o/N] ' "$src" >&2
-  read -r ans
-  case "$ans" in
-    o|O|y|Y) _senv_wipe "$src" && echo "senv: $src effacé" >&2 ;;
-    *) echo "senv: pensez à ne pas versionner $src (.gitignore)" >&2 ;;
-  esac
+  if _senv_ask "effacer $src (en clair) ?" n; then
+    _senv_wipe "$src" && echo "senv: $src effacé" >&2
+  else
+    echo "senv: pensez à ne pas versionner $src (.gitignore)" >&2
+  fi
 )
 
 # Déchiffre un .env.secure vers un .env en clair (inverse de init).
@@ -454,9 +473,7 @@ _senv_decode() (
   [ -f "$f" ] || { echo "senv: $f introuvable" >&2; exit 1; }
   [ -r "$id" ] || { echo "senv: $id absent, lancez 'senv register'" >&2; exit 1; }
   if [ -e "$out" ]; then
-    printf 'senv: %s existe déjà, écraser ? [o/N] ' "$out" >&2
-    read -r ans
-    case "$ans" in o|O|y|Y) ;; *) echo "senv: abandon" >&2; exit 1 ;; esac
+    _senv_ask "$out existe déjà, écraser ?" n || { echo "senv: abandon" >&2; exit 1; }
   fi
 
   trap 'rm -f "$out.new"' EXIT
@@ -630,10 +647,40 @@ _senv_wipe() {
   rm -f "$1"
 }
 
+# edit, puis chargement des variables dans le shell courant si l'utilisateur
+# le demande. Pas de sous-shell ici : les export doivent atteindre le shell.
+# _senv_edit envoie le clair édité sur le descripteur 3, un pipe capturé ici
+# en mémoire (comme load) : la YubiKey n'est touchée qu'une fois, au
+# déchiffrement, et le clair ne repasse pas par le disque. Sa sortie standard
+# est renvoyée vers stderr pour que vim garde le terminal.
+# Exécuté en script (bash senv.sh edit), le chargement n'aurait pas d'effet :
+# il n'est pas proposé.
+_senv_edit_load() {
+  local _senv_p _senv_rc
+  if [ -n "$_senv_main" ]; then
+    _senv_edit "$1" "$2" "$3"
+    return
+  fi
+  _senv_p=$(_senv_edit "$1" "$2" "$3" load 3>&1 >&2)
+  _senv_rc=$?
+  if [ $_senv_rc -eq 0 ] && [ -n "$_senv_p" ]; then
+    if _senv_validate "$_senv_p"; then
+      _senv_load "$_senv_p"
+      echo "senv: variables chargées" >&2
+    else
+      _senv_rc=1
+    fi
+  fi
+  _senv_p=
+  return $_senv_rc
+}
+
 # Sous-shell : le trap EXIT supprime le temporaire quoi qu'il arrive
 # (fin normale, erreur, Ctrl-C), sans toucher aux traps du shell appelant.
+# $4 = load : propose à la fin d'envoyer le clair sur le descripteur 3
+# (voir _senv_edit_load). vim et age ne reçoivent pas ce descripteur.
 _senv_edit() (
-  f=$1 id=$2 rcp=$3
+  f=$1 id=$2 rcp=$3 load=${4:-}
   umask 077
   [ -r "$rcp" ] || { echo "senv: $rcp absent, lancez 'senv register'" >&2; exit 1; }
 
@@ -644,7 +691,7 @@ _senv_edit() (
   if [ -f "$f" ]; then
     [ -r "$id" ] || { echo "senv: $id absent, lancez 'senv register'" >&2; exit 1; }
     echo "senv: touchez la YubiKey..." >&2
-    age -d -i "$id" "$f" > "$tmp" || { echo "senv: échec du déchiffrement" >&2; exit 1; }
+    age -d -i "$id" "$f" > "$tmp" 3>&- || { echo "senv: échec du déchiffrement" >&2; exit 1; }
   fi
   before=$(cksum < "$tmp")
 
@@ -652,21 +699,27 @@ _senv_edit() (
     # -n : pas de swap, -i NONE : pas de viminfo, ni backup ni undo sur disque
     vim -n -i NONE \
       --cmd 'set noswapfile nobackup nowritebackup noundofile viminfo=' \
-      -c 'set filetype=sh' "$tmp" || exit 1
+      -c 'set filetype=sh' "$tmp" 3>&- || exit 1
     _senv_validate "$(tr -d '\r' < "$tmp")" && break
-    printf 'senv: rééditer (o) ou abandonner sans enregistrer (a) ? [o/a] ' >&2
-    read -r ans
-    case "$ans" in a|A) echo "senv: abandon" >&2; exit 1 ;; esac
+    _senv_ask "rééditer (o) ou abandonner sans enregistrer (n) ?" o n ||
+      { echo "senv: abandon" >&2; exit 1; }
   done
 
   if [ -f "$f" ] && [ "$(cksum < "$tmp")" = "$before" ]; then
-    echo "senv: aucun changement" >&2; exit 0
+    echo "senv: aucun changement" >&2
+  else
+    age -R "$rcp" -o "$f.new" "$tmp" 3>&- || {
+      rm -f "$f.new"; echo "senv: échec du chiffrement" >&2; exit 1
+    }
+    [ -f "$f" ] && cp -f "$f" "$f.bak"
+    mv -f "$f.new" "$f" || exit 1
+    echo "senv: $f rechiffré (ancienne version : $f.bak)" >&2
   fi
 
-  age -R "$rcp" -o "$f.new" "$tmp" || { rm -f "$f.new"; echo "senv: échec du chiffrement" >&2; exit 1; }
-  [ -f "$f" ] && cp -f "$f" "$f.bak"
-  mv -f "$f.new" "$f" || exit 1
-  echo "senv: $f rechiffré (ancienne version : $f.bak)" >&2
+  if [ -n "$load" ] && _senv_ask "charger les variables dans le shell courant ?" o; then
+    tr -d '\r' < "$tmp" >&3 || exit 1
+  fi
+  exit 0
 )
 
 # Rechiffre un fichier vers les destinataires actuels en le déchiffrant avec
@@ -724,7 +777,7 @@ _senv_zsh_complete() {
     'load:charge les variables dans le shell courant'
     'set:charge les variables dans le shell courant (alias de load)'
     'unset:supprime ces variables du shell courant'
-    'edit:édite dans vim puis rechiffre'
+    'edit:édite dans vim, rechiffre, propose de charger'
     'rekey:rechiffre vers la clé actuelle'
     'version:affiche la version'
     'help:aide'
