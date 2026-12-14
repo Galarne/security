@@ -1,23 +1,33 @@
 # senv : .env chiffré avec age + YubiKey (age-plugin-yubikey)
-# Version 0.6
+# Version 0.7
 #
 # Compatible bash 3.2+ et zsh : Linux, macOS, Windows (Git Bash / MSYS2), WSL.
 # Autocomplétion des commandes et des fichiers en bash et en zsh.
+#
+# Clé principale : une seule clé chiffre (recipients.txt), post-quantique
+# par défaut (hybride ML-KEM-768 + P-256, age1tagpq1..., age-plugin-yubikey
+# 0.6+, age 1.3+ ; https://age-encryption.org/pq-warning). Les autres clés
+# "toucher sans PIN" de la YubiKey servent encore à déchiffrer : un fichier
+# qui n'est pas chiffré avec la clé principale est signalé, et load propose
+# de le rechiffrer. Rotation : senv create-new-encryption-key.
 #
 # Installation complète après un git clone :
 #     bash senv.sh setup
 #
 # Commandes :
 #     senv setup              installation + ~/.bashrc / ~/.zshrc + dépendances + clé YubiKey
-#     senv setup-key [nom]    crée la clé dans la YubiKey (toucher, sans PIN) puis register
-#     senv register           enregistre l'identité YubiKey et le destinataire age
+#     senv create-new-encryption-key [nom]  nouvelle clé post-quantique, qui devient la clé principale
+#     senv setup-key [nom]    alias de create-new-encryption-key
+#     senv remove-encryption-key  liste les clés (techno, date) et supprime celle choisie
+#     senv register           enregistre les identités YubiKey et la clé principale
 #     senv init [.env] [sortie]  chiffre un .env en clair vers .env.secure
 #     senv decode [fichier] [sortie]  déchiffre .env.secure vers un .env en clair
 #     senv load   [fichier]   déchiffre et charge les variables dans le shell courant
 #     senv set    [fichier]   alias de load
 #     senv unset  [fichier]   déchiffre et supprime ces variables du shell courant
 #     senv edit   [fichier]   déchiffre, ouvre dans vim, rechiffre, propose de charger
-#     senv rekey  [fichier]   rechiffre vers la clé actuelle (migration d'une ancienne clé)
+#     senv rotate [fichier]   rechiffre le fichier avec la clé principale
+#     senv rekey  [fichier]   alias de rotate
 #     senv version            affiche la version
 #     senv help               aide
 #
@@ -26,10 +36,13 @@
 #
 # Variable optionnelle :
 #     SENV_DIR   dossier de config     (défaut : ~/.config/senv)
+#                identity.txt       toutes les clés (déchiffrement)
+#                main-identity.txt  la clé principale (déchiffrement)
+#                recipients.txt     la clé principale (chiffrement)
 
 # Version affichée au début de chaque commande (permet de vérifier
 # que la mise à jour a bien été prise en compte).
-SENV_VERSION=0.6
+SENV_VERSION=0.7
 
 # Chemin de ce fichier et mode de chargement : sourcé (fonction senv dans le
 # shell) ou exécuté directement (bash senv.sh setup).
@@ -47,7 +60,7 @@ fi
 _SENV_SRC="$(cd "$(dirname "$_senv_self")" && pwd -P)/$(basename "$_senv_self")"
 unset _senv_self
 
-_SENV_CMDS="setup setup-key register init decode load set unset edit rekey version help"
+_SENV_CMDS="setup create-new-encryption-key setup-key remove-encryption-key register init decode load set unset edit rotate rekey version help"
 
 senv() {
   # zsh : comportement sh (découpage des mots, trap EXIT des sous-shells,
@@ -68,21 +81,23 @@ senv() {
     version|-v|--version) return 0 ;;
     setup) _senv_setup "$cfg" "$id" "$rcp"; return ;;
     ""|help|-h|--help) _senv_usage; return 0 ;;
-    setup-key|register|init|decode|load|set|unset|edit|rekey) ;;
+    create-new-encryption-key|setup-key|remove-encryption-key|register|init|decode|load|set|unset|edit|rotate|rekey) ;;
     *) echo "senv: commande inconnue : $1" >&2; _senv_usage; return 2 ;;
   esac
 
   _senv_check_deps || return 1
 
   case "$1" in
-    setup-key) _senv_setup_key "${2:-senv}" && _senv_register "$cfg" "$id" "$rcp" ;;
+    create-new-encryption-key|setup-key)
+               _senv_new_key "${2:-senv-$(date +%Y%m%d)}" "$cfg" "$id" "$rcp" ;;
     register)  _senv_register "$cfg" "$id" "$rcp" ;;
     init)      _senv_import "${2:-.env}" "${3:-}" "$rcp" ;;
-    decode)    _senv_decode "$file" "${3:-}" "$id" ;;
-    load|set)  _senv_set "$file" "$id" ;;
-    unset)     _senv_unset "$file" "$id" ;;
-    edit)      _senv_edit_load "$file" "$id" "$rcp" ;;
-    rekey)     _senv_rekey "$file" "$rcp" ;;
+    decode)    _senv_decode "$file" "${3:-}" "$cfg" ;;
+    load|set)  _senv_set "$file" "$cfg" "$rcp" ;;
+    unset)     _senv_unset "$file" "$cfg" ;;
+    edit)      _senv_edit_load "$file" "$cfg" "$rcp" ;;
+    rotate|rekey) _senv_rekey "$file" "$rcp" ;;
+    remove-encryption-key) _senv_remove_key "$cfg" "$id" "$rcp" ;;
   esac
 }
 
@@ -92,8 +107,17 @@ usage: senv <commande> [arguments]
 
 Installation :
   setup                   installation, ~/.bashrc / ~/.zshrc, dépendances, clé YubiKey
-  setup-key [nom]         crée une clé age sur la YubiKey (toucher, sans PIN)
-  register                enregistre l'identité et le destinataire de la YubiKey
+  register                enregistre les identités et la clé principale de la YubiKey
+
+Clé principale (une seule clé chiffre, les autres déchiffrent encore) :
+  create-new-encryption-key [nom]
+                          crée une clé post-quantique sur la YubiKey (toucher,
+                          sans PIN), qui devient la clé principale
+  setup-key [nom]         alias de create-new-encryption-key
+  remove-encryption-key   liste les clés (techno, date de création) et supprime
+                          celle choisie de la YubiKey (sauf la clé principale)
+  rotate [fichier]        rechiffre le fichier avec la clé principale
+  rekey [fichier]         alias de rotate
 
 Fichiers (par défaut ./.env.secure dans le dossier courant) :
   init [.env] [sortie]    chiffre un .env en clair (défaut ./.env)
@@ -101,12 +125,12 @@ Fichiers (par défaut ./.env.secure dans le dossier courant) :
   decode [fichier] [sortie]
                           déchiffre vers un .env en clair
                           (défaut : .env à côté du fichier chiffré)
-  load [fichier]          charge les variables dans le shell courant
+  load [fichier]          charge les variables dans le shell courant ; propose de
+                          rechiffrer si ce n'est pas la clé principale
   set [fichier]           alias de load
   unset [fichier]         supprime ces variables du shell courant
   edit [fichier]          édite dans vim puis rechiffre (crée le fichier si absent)
                           et propose de charger les variables (un seul toucher)
-  rekey [fichier]         rechiffre vers la clé actuelle (ancienne clé avec PIN)
 
   version                 affiche la version
   help                    cette aide
@@ -115,6 +139,7 @@ Exemples :
   cd mon-projet && senv init && senv load
   senv load ~/projets/api/.env.secure
   senv decode            # ./.env.secure -> ./.env (en clair)
+  senv create-new-encryption-key   # rotation de la clé principale
 EOF
 }
 
@@ -286,7 +311,7 @@ _senv_add_line() {
 # ensuite : un échec des dépendances ou de la YubiKey n'empêche pas
 # d'avoir la commande senv (setup, setup-key, register restent utilisables).
 _senv_setup() {
-  local cfg=$1 id=$2 rcp=$3 os dest rc=0 zrc line
+  local cfg=$1 id=$2 rcp=$3 os dest rc=0 zrc line keys
   os=$(_senv_os)
   dest="$cfg/senv.sh"
   echo "senv: système détecté : $os" >&2
@@ -328,50 +353,81 @@ _senv_setup() {
     return 1
   fi
 
-  # 4. Clé YubiKey : réutiliser une clé age "toucher sans PIN" ou en créer une
-  if age-plugin-yubikey --list 2>/dev/null | _senv_touch_only | grep -q '^age1yubikey'; then
-    echo "senv: clé age (toucher, sans PIN) trouvée sur la YubiKey :" >&2
-    age-plugin-yubikey --list | _senv_touch_only >&2
-    _senv_ask "la réutiliser (o) ou en créer une nouvelle (n) ?" o ||
-      { _senv_setup_key senv || rc=1; }
+  # 4. Clé YubiKey : réutiliser une clé age post-quantique "toucher sans PIN"
+  #    ou en créer une. Une clé non post-quantique seule : création proposée,
+  #    l'ancienne clé restant utilisable pour déchiffrer.
+  keys=$(age-plugin-yubikey --list 2>/dev/null | _senv_touch_only)
+  if printf '%s\n' "$keys" | _senv_pq_only | grep -q '^age1'; then
+    echo "senv: clé age post-quantique (toucher, sans PIN) trouvée sur la YubiKey :" >&2
+    printf '%s\n' "$keys" | _senv_pq_only >&2
+    if _senv_ask "la réutiliser (o) ou en créer une nouvelle (n) ?" o; then
+      _senv_register "$cfg" "$id" "$rcp" || rc=1
+    else
+      _senv_new_key senv "$cfg" "$id" "$rcp" || rc=1
+    fi
+  elif printf '%s\n' "$keys" | grep -q '^age1'; then
+    echo "senv: la clé age de la YubiKey n'est pas post-quantique :" >&2
+    printf '%s\n' "$keys" >&2
+    echo "      une nouvelle clé post-quantique deviendrait la clé principale," >&2
+    echo "      l'ancienne restant utilisable pour déchiffrer." >&2
+    _senv_new_key senv "$cfg" "$id" "$rcp" || _senv_register "$cfg" "$id" "$rcp" || rc=1
   else
     echo "senv: aucune clé age 'toucher sans PIN' sur la YubiKey (est-elle branchée ?)" >&2
-    _senv_setup_key senv || rc=1
+    _senv_new_key senv "$cfg" "$id" "$rcp" || rc=1
   fi
-  [ $rc -eq 0 ] && { _senv_register "$cfg" "$id" "$rcp" || rc=1; }
   if [ $rc -ne 0 ]; then
     echo "senv: senv est installé, mais la clé n'est pas configurée." >&2
-    echo "      Branchez la YubiKey puis : 'senv setup-key' ou 'senv register'." >&2
+    echo "      Branchez la YubiKey puis : 'senv create-new-encryption-key' ou 'senv register'." >&2
     return 1
   fi
 
   echo "senv: terminé. Ouvrez un nouveau terminal (ou '. ~/.bashrc' / '. ~/.zshrc')," >&2
   echo "      puis 'senv init' (convertit .env) ou 'senv edit' dans le dossier d'un projet." >&2
-  echo "      Fichiers chiffrés avec une ancienne clé : 'senv rekey [fichier]'." >&2
 }
 
 # Crée une clé age dans un slot libre de la YubiKey. Le toucher est imposé
 # par la clé elle-même (touch policy always) et aucun PIN n'est demandé au
 # déchiffrement (pin policy never) : chaque age est un nouveau processus,
 # donc 'once' redemanderait le PIN à chaque lecture.
+# Type tagpq : hybride ML-KEM-768 + P-256 (age1tagpq1...), résistant à un
+# futur ordinateur quantique (age-plugin-yubikey 0.6+). Les clés existantes
+# ne sont pas touchées.
 _senv_setup_key() {
   local name=$1
   echo "senv: clés age déjà présentes sur la YubiKey :" >&2
   age-plugin-yubikey --list >&2 || return 1
-  _senv_ask "créer une nouvelle clé '$name' (toucher obligatoire) ?" n ||
+  _senv_ask "créer une nouvelle clé post-quantique '$name' (toucher obligatoire) ?" n ||
     { echo "senv: abandon" >&2; return 1; }
   echo "senv: saisissez le PIN (création uniquement) puis touchez la YubiKey quand elle clignote..." >&2
   age-plugin-yubikey --generate \
+    --type tagpq \
     --name "$name" \
     --touch-policy always \
     --pin-policy never > /dev/null || {
     echo "senv: échec de la création de la clé" >&2
+    echo "      Clé post-quantique : age-plugin-yubikey 0.6 ou plus récent requis" >&2
+    echo "      (age-plugin-yubikey --version)." >&2
     echo "      Si l'erreur concerne la clé de gestion (management key, YubiKey 5.7+ en AES," >&2
-    echo "      non géré par age-plugin-yubikey) :" >&2
+    echo "      non géré par les versions antérieures à 0.6) :" >&2
     echo "      ykman piv access change-management-key -a TDES --generate --protect" >&2
     echo "      puis relancez 'senv setup'." >&2
     return 1
   }
+}
+
+# Rotation : crée une clé post-quantique et en fait la clé principale.
+# Les autres clés restent dans identity.txt pour déchiffrer les fichiers
+# existants ; load propose de les rechiffrer au fil de l'eau.
+_senv_new_key() {
+  local name=$1 cfg=$2 id=$3 rcp=$4 before new
+  before=$(age-plugin-yubikey --list 2>/dev/null | grep '^age1')
+  _senv_setup_key "$name" || return 1
+  new=$(age-plugin-yubikey --list | _senv_touch_only | grep '^age1' |
+    grep -vxF "$before" | tail -n 1)
+  [ -n "$new" ] || { echo "senv: nouvelle clé introuvable sur la YubiKey" >&2; return 1; }
+  _senv_register "$cfg" "$id" "$rcp" "$new" || return 1
+  echo "senv: les fichiers existants restent lisibles avec l'ancienne clé ;" >&2
+  echo "      'senv load' propose de les rechiffrer, ou 'senv rotate [fichier]'." >&2
 }
 
 # Filtre la sortie de age-plugin-yubikey (--identity ou --list) : ne garde
@@ -389,9 +445,120 @@ _senv_touch_only() {
     }'
 }
 
-# Sous-shell : umask local, pas d'effet sur le shell appelant.
-_senv_register() (
+# Ne garde que les blocs de clés post-quantiques (age1tagpq1 / age1pq1).
+_senv_pq_only() {
+  awk '
+    /^#/ { blk = blk $0 "\n"; next }
+    /^[[:space:]]*$/ { next }
+    {
+      if ((blk $0) ~ /age1(tag)?pq1/) printf "%s%s\n\n", blk, $0
+      blk = ""
+    }'
+}
+
+# Ne garde que le bloc dont la ligne de clé vaut $1, ou dont la ligne
+# '# Serial: ..., Slot: ...' vaut $2 (pour retrouver dans --identity,
+# dont la ligne de clé ne contient pas le destinataire, une clé de --list).
+_senv_pick() {
+  SENV_K=$1 SENV_S=${2:-} awk '
+    /^#/ { blk = blk $0 "\n"; if ($0 ~ /Serial:/) ser = $0; next }
+    /^[[:space:]]*$/ { next }
+    {
+      if ($0 == ENVIRON["SENV_K"] || (ser != "" && ser == ENVIRON["SENV_S"]))
+        printf "%s%s\n\n", blk, $0
+      blk = ""; ser = ""
+    }'
+}
+
+# Tableau des clés de --list, une ligne par clé, champs séparés par
+# "|" : série, slot, nom, date de création, destinataire.
+_senv_key_table() {
+  awk '
+    { sub(/\r$/, "") }
+    /^#/ {
+      if ($0 ~ /Serial:/) {
+        ser = $0; sub(/.*Serial: */, "", ser); sub(/,.*/, "", ser)
+        slot = $0; sub(/.*Slot: */, "", slot)
+      } else if ($0 ~ /Name:/) { name = $0; sub(/.*Name: */, "", name) }
+      else if ($0 ~ /Created:/) { cr = $0; sub(/.*Created: */, "", cr) }
+      next
+    }
+    /^[[:space:]]*$/ { next }
+    { printf "%s|%s|%s|%s|%s\n", ser, slot, name, cr, $0; ser = slot = name = cr = "" }'
+}
+
+# remove-encryption-key : liste les clés age de la YubiKey (techno, date de
+# création, clé principale), puis supprime celle choisie avec ykman.
+# La clé principale ne peut pas être supprimée. Les slots de
+# age-plugin-yubikey (1 à 20) sont les slots PIV "retired" 82 à 95 (hexa).
+# Sans le certificat, age-plugin-yubikey n'utilise plus la clé ; la clé
+# privée est effacée aussi si la YubiKey le permet (firmware 5.7+).
+_senv_remove_key() (
   cfg=$1 id=$2 rcp=$3
+  main=$(grep '^age1' "$rcp" 2>/dev/null | tr -d '\r' | head -n 1)
+  list=$(age-plugin-yubikey --list | _senv_key_table) || exit 1
+  [ -n "$list" ] || { echo "senv: aucune clé age sur la YubiKey" >&2; exit 1; }
+
+  n=0
+  echo "senv: clés age de la YubiKey :" >&2
+  while IFS="|" read -r ser slot name cr key; do
+    n=$((n + 1))
+    case $key in
+      age1tagpq1*|age1pq1*) tech="post-quantique (ML-KEM-768 + P-256)" ;;
+      *) tech="classique P-256, NON post-quantique" ;;
+    esac
+    mark=
+    [ "$key" = "$main" ] && mark="  [clé principale]"
+    printf '  %d. %s - %s - créée : %s - slot %s%s\n' \
+      "$n" "${name:-sans nom}" "$tech" "${cr:-date inconnue}" "$slot" "$mark" >&2
+  done <<EOF
+$list
+EOF
+
+  printf 'senv: numéro de la clé à supprimer (Entrée : abandon) : ' >&2
+  read -r num || num=
+  case $num in
+    ''|*[!0-9]*) echo "senv: abandon" >&2; exit 1 ;;
+  esac
+  [ "$num" -ge 1 ] && [ "$num" -le $n ] || { echo "senv: numéro invalide : $num" >&2; exit 1; }
+  IFS="|" read -r ser slot name cr key <<EOF
+$(printf '%s\n' "$list" | sed -n "${num}p")
+EOF
+  if [ "$key" = "$main" ]; then
+    echo "senv: c'est la clé principale : créez d'abord sa remplaçante" >&2
+    echo "      (senv create-new-encryption-key)" >&2
+    exit 1
+  fi
+
+  hex=$(printf '%x' $((0x81 + slot)))
+  echo "senv: les fichiers encore chiffrés avec '${name:-sans nom}' ne pourront plus être" >&2
+  echo "      déchiffrés : rechiffrez-les avant (senv load ou senv rotate [fichier])." >&2
+  _senv_ask "supprimer définitivement '${name:-sans nom}' (slot PIV $hex) ?" n ||
+    { echo "senv: abandon" >&2; exit 1; }
+
+  if ! command -v ykman >/dev/null 2>&1; then
+    echo "senv: ykman introuvable (https://developers.yubico.com/yubikey-manager/)." >&2
+    echo "      À lancer à la main, puis 'senv register' :" >&2
+    echo "      ykman --device $ser piv certificates delete $hex" >&2
+    echo "      ykman --device $ser piv keys delete $hex" >&2
+    exit 1
+  fi
+  echo "senv: ykman peut demander la clé de gestion (management key) ou le PIN..." >&2
+  ykman --device "$ser" piv certificates delete "$hex" ||
+    { echo "senv: échec de la suppression, clé conservée" >&2; exit 1; }
+  ykman --device "$ser" piv keys delete "$hex" ||
+    echo "senv: clé privée non effacée (YubiKey 5.7+ requise), mais plus utilisable par age" >&2
+  echo "senv: clé '${name:-sans nom}' supprimée" >&2
+  _senv_register "$cfg" "$id" "$rcp" >&2
+)
+
+# Sous-shell : umask local, pas d'effet sur le shell appelant.
+# identity.txt : toutes les clés "toucher sans PIN" (déchiffrement).
+# recipients.txt et main-identity.txt : la clé principale, seule à chiffrer :
+# $4 si donnée, sinon la clé principale actuelle si elle est toujours sur la
+# YubiKey, sinon la dernière clé post-quantique, sinon la dernière clé.
+_senv_register() (
+  cfg=$1 id=$2 rcp=$3 main=${4:-}
   umask 077
   mkdir -p "$cfg" || exit 1
   # L'identité ne contient pas de secret : seulement une référence
@@ -402,15 +569,34 @@ _senv_register() (
   ids=$(printf '%s\n' "$all" | _senv_touch_only)
   if [ -z "$ids" ]; then
     echo "senv: aucune clé 'touch policy: always' + 'PIN policy: never' sur la YubiKey." >&2
-    echo "      Créez-en une avec : senv setup-key" >&2
+    echo "      Créez-en une avec : senv create-new-encryption-key" >&2
     exit 1
   fi
-  printf '%s\n' "$ids" > "$id" || exit 1
   all=$(age-plugin-yubikey --list) || exit 1
-  printf '%s\n' "$all" | _senv_touch_only > "$rcp" || exit 1
-  grep -q '^age1yubikey' "$rcp" || { echo "senv: destinataire introuvable" >&2; exit 1; }
-  echo "senv: identité   -> $id"
-  echo "senv: destinataire -> $rcp"
+  keys=$(printf '%s\n' "$all" | _senv_touch_only)
+
+  if [ -z "$main" ]; then
+    cur=$(grep '^age1' "$rcp" 2>/dev/null | head -n 1)
+    if [ -n "$cur" ] && printf '%s\n' "$keys" | grep -qxF "$cur"; then
+      main=$cur
+    else
+      main=$(printf '%s\n' "$keys" | _senv_pq_only | grep '^age1' | tail -n 1)
+      [ -n "$main" ] || main=$(printf '%s\n' "$keys" | grep '^age1' | tail -n 1)
+    fi
+  fi
+  blk=$(printf '%s\n' "$keys" | _senv_pick "$main")
+  ser=$(printf '%s\n' "$blk" | grep 'Serial:')
+  mid=$(printf '%s\n' "$ids" | _senv_pick "" "$ser")
+  if [ -z "$blk" ] || [ -z "$mid" ]; then
+    echo "senv: clé principale $main introuvable sur la YubiKey" >&2
+    exit 1
+  fi
+
+  printf '%s\n' "$ids" > "$id" || exit 1
+  printf '%s\n' "$mid" > "$cfg/main-identity.txt" || exit 1
+  printf '%s\n' "$blk" > "$rcp" || exit 1
+  echo "senv: identités      -> $id"
+  echo "senv: clé principale -> $rcp ($main)"
 )
 
 # Vérifie que chaque ligne est vide, un commentaire ou 'NOM=...',
@@ -463,23 +649,70 @@ _senv_import() (
   fi
 )
 
+# Déchiffre $1 sur la sortie standard, d'abord avec la clé principale seule
+# ($2/main-identity.txt), puis, si le fichier n'est pas chiffré pour elle,
+# avec toutes les clés ($2/identity.txt). age-plugin-yubikey écarte une clé
+# qui ne correspond pas sans demander de toucher.
+# Retour : 0 (clé principale), 3 (autre clé, message affiché), 1 (échec).
+# La sortie d'erreur de age est capturée (pas le clair, qui part sur le
+# descripteur 3 = sortie standard) pour reconnaitre "no identity matched".
+_senv_age_dec() {
+  local f=$1 m="$2/main-identity.txt" all="$2/identity.txt" e rc
+  [ -r "$all" ] || { echo "senv: $all absent, lancez 'senv register'" >&2; return 1; }
+  echo "senv: touchez la YubiKey..." >&2
+  if [ ! -r "$m" ]; then
+    echo "senv: clé principale non enregistrée, lancez 'senv register'" >&2
+    age -d -i "$all" "$f" || return 1
+    return 0
+  fi
+  { e=$(age -d -i "$m" "$f" 2>&1 >&3 3>&-); } 3>&1
+  rc=$?
+  case $e in
+    *"no identity matched"*) ;;
+    *)
+      [ -n "$e" ] && printf '%s\n' "$e" >&2
+      [ $rc -eq 0 ] && return 0
+      return 1 ;;
+  esac
+  echo "senv: $f n'utilise pas la clé principale : ancienne clé, touchez à nouveau la YubiKey..." >&2
+  age -d -i "$all" "$f" || return 1
+  return 3
+}
+
+# Rechiffre $1 avec la clé principale ($2) à partir du clair $3, en mémoire
+# (builtin printf vers un pipe). Ancienne version gardée en $1.bak.
+_senv_reencrypt() (
+  f=$1 rcp=$2
+  umask 077
+  trap 'rm -f "$f.new"' EXIT
+  trap 'exit 130' INT TERM HUP
+  printf '%s\n' "$3" | age -R "$rcp" -o "$f.new" || {
+    echo "senv: échec du rechiffrement, $f inchangé" >&2; exit 1
+  }
+  cp -f "$f" "$f.bak" && mv -f "$f.new" "$f" || exit 1
+  echo "senv: $f rechiffré avec la clé principale (ancienne version : $f.bak)" >&2
+)
+
 # Déchiffre un .env.secure vers un .env en clair (inverse de init).
 # Sous-shell : umask et traps locaux. Écriture dans un .new puis mv,
 # le .new est supprimé en cas d'échec ou d'interruption.
 _senv_decode() (
-  f=$1 out=$2 id=$3
+  f=$1 out=$2 cfg=$3
   umask 077
   [ -n "$out" ] || out="$(dirname "$f")/.env"
   [ -f "$f" ] || { echo "senv: $f introuvable" >&2; exit 1; }
-  [ -r "$id" ] || { echo "senv: $id absent, lancez 'senv register'" >&2; exit 1; }
   if [ -e "$out" ]; then
     _senv_ask "$out existe déjà, écraser ?" n || { echo "senv: abandon" >&2; exit 1; }
   fi
 
   trap 'rm -f "$out.new"' EXIT
   trap 'exit 130' INT TERM HUP
-  echo "senv: touchez la YubiKey..." >&2
-  age -d -i "$id" -o "$out.new" "$f" || { echo "senv: échec du déchiffrement" >&2; exit 1; }
+  _senv_age_dec "$f" "$cfg" > "$out.new"
+  case $? in
+    0) ;;
+    3) echo "senv: pour le rechiffrer avec la clé principale : senv rotate $f" >&2 ;;
+    *) echo "senv: échec du déchiffrement" >&2; exit 1 ;;
+  esac
   mv -f "$out.new" "$out" || exit 1
   echo "senv: $f -> $out (en clair)" >&2
   echo "senv: pensez à ne pas versionner $out (.gitignore) ; 'senv init' pour rechiffrer" >&2
@@ -487,23 +720,32 @@ _senv_decode() (
 
 # load / set. Pas de sous-shell ici : les export doivent atteindre le shell courant.
 # Le clair ne transite que par un pipe (substitution de commande) et la mémoire.
+# Fichier qui n'est pas chiffré avec la clé principale : propose de le
+# rechiffrer (oui par défaut), sans nouveau toucher.
 _senv_set() {
-  local _senv_f=$1 _senv_id=$2 _senv_p
+  local _senv_f=$1 _senv_cfg=$2 _senv_rcp=$3 _senv_p _senv_rc
   [ -f "$_senv_f" ] || { echo "senv: $_senv_f introuvable" >&2; return 1; }
-  [ -r "$_senv_id" ] || { echo "senv: $_senv_id absent, lancez 'senv register'" >&2; return 1; }
 
-  echo "senv: touchez la YubiKey..." >&2
-  _senv_p=$(age -d -i "$_senv_id" "$_senv_f") || {
-    echo "senv: échec du déchiffrement" >&2; return 1
-  }
+  _senv_p=$(_senv_age_dec "$_senv_f" "$_senv_cfg")
+  _senv_rc=$?
+  if [ $_senv_rc -eq 1 ]; then
+    _senv_p=; echo "senv: échec du déchiffrement" >&2; return 1
+  fi
   _senv_p=${_senv_p//$'\r'/}
 
   if ! _senv_validate "$_senv_p"; then
     _senv_p=; return 1
   fi
   _senv_load "$_senv_p"
-  _senv_p=
   echo "senv: variables chargées" >&2
+  if [ $_senv_rc -eq 3 ] && _senv_ask "rechiffrer $_senv_f avec la clé principale ?" o; then
+    _senv_reencrypt "$_senv_f" "$_senv_rcp" "$_senv_p"
+    _senv_rc=$?
+  else
+    _senv_rc=0
+  fi
+  _senv_p=
+  return $_senv_rc
 }
 
 # Réduit la ligne validée _senv_l (variable de l'appelant) à 'NOM=valeur' :
@@ -596,15 +838,16 @@ _senv_expand() {
 # Comme load, sans sous-shell : les unset doivent atteindre le shell courant.
 # Déchiffre le fichier pour connaitre les noms, puis supprime ces variables.
 _senv_unset() {
-  local _senv_f=$1 _senv_id=$2 _senv_p _senv_l _senv_n=0
+  local _senv_f=$1 _senv_cfg=$2 _senv_p _senv_l _senv_n=0
   local _senv_re='^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*='
   [ -f "$_senv_f" ] || { echo "senv: $_senv_f introuvable" >&2; return 1; }
-  [ -r "$_senv_id" ] || { echo "senv: $_senv_id absent, lancez 'senv register'" >&2; return 1; }
 
-  echo "senv: touchez la YubiKey..." >&2
-  _senv_p=$(age -d -i "$_senv_id" "$_senv_f") || {
-    echo "senv: échec du déchiffrement" >&2; return 1
-  }
+  _senv_p=$(_senv_age_dec "$_senv_f" "$_senv_cfg")
+  case $? in
+    0) ;;
+    3) echo "senv: pour le rechiffrer avec la clé principale : senv rotate $_senv_f" >&2 ;;
+    *) _senv_p=; echo "senv: échec du déchiffrement" >&2; return 1 ;;
+  esac
   _senv_p=${_senv_p//$'\r'/}
 
   if ! _senv_validate "$_senv_p"; then
@@ -679,8 +922,10 @@ _senv_edit_load() {
 # (fin normale, erreur, Ctrl-C), sans toucher aux traps du shell appelant.
 # $4 = load : propose à la fin d'envoyer le clair sur le descripteur 3
 # (voir _senv_edit_load). vim et age ne reçoivent pas ce descripteur.
+# Un fichier qui n'utilise pas la clé principale est rechiffré avec elle,
+# même sans changement.
 _senv_edit() (
-  f=$1 id=$2 rcp=$3 load=${4:-}
+  f=$1 cfg=$2 rcp=$3 load=${4:-} other=
   umask 077
   [ -r "$rcp" ] || { echo "senv: $rcp absent, lancez 'senv register'" >&2; exit 1; }
 
@@ -689,9 +934,12 @@ _senv_edit() (
   trap 'exit 130' INT TERM HUP
 
   if [ -f "$f" ]; then
-    [ -r "$id" ] || { echo "senv: $id absent, lancez 'senv register'" >&2; exit 1; }
-    echo "senv: touchez la YubiKey..." >&2
-    age -d -i "$id" "$f" > "$tmp" 3>&- || { echo "senv: échec du déchiffrement" >&2; exit 1; }
+    _senv_age_dec "$f" "$cfg" > "$tmp" 3>&-
+    case $? in
+      0) ;;
+      3) other=1 ;;
+      *) echo "senv: échec du déchiffrement" >&2; exit 1 ;;
+    esac
   fi
   before=$(cksum < "$tmp")
 
@@ -705,7 +953,7 @@ _senv_edit() (
       { echo "senv: abandon" >&2; exit 1; }
   done
 
-  if [ -f "$f" ] && [ "$(cksum < "$tmp")" = "$before" ]; then
+  if [ -f "$f" ] && [ -z "$other" ] && [ "$(cksum < "$tmp")" = "$before" ]; then
     echo "senv: aucun changement" >&2
   else
     age -R "$rcp" -o "$f.new" "$tmp" 3>&- || {
@@ -722,9 +970,9 @@ _senv_edit() (
   exit 0
 )
 
-# Rechiffre un fichier vers les destinataires actuels en le déchiffrant avec
-# toutes les clés de la YubiKey (y compris une ancienne clé avec PIN).
-# Le clair ne transite que par un pipe.
+# rotate / rekey : rechiffre un fichier avec la clé principale en le
+# déchiffrant avec toutes les clés de la YubiKey (y compris une ancienne clé
+# avec PIN). Le clair ne transite que par un pipe.
 _senv_rekey() (
   f=$1 rcp=$2
   umask 077
@@ -743,18 +991,18 @@ _senv_rekey() (
   }
   cp -f "$f" "$f.bak"
   mv -f "$f.new" "$f" || exit 1
-  echo "senv: $f rechiffré pour la clé sans PIN (ancienne version : $f.bak)" >&2
+  echo "senv: $f rechiffré avec la clé principale (ancienne version : $f.bak)" >&2
 )
 
 # Autocomplétion bash : commandes, puis fichiers (.env.secure et dossiers
-# en priorité pour decode, load, set, unset, edit, rekey).
+# en priorité pour decode, load, set, unset, edit, rotate, rekey).
 _senv_bash_complete() {
   local cur=${COMP_WORDS[COMP_CWORD]} IFS=$' \t\n'
   COMPREPLY=()
   case "$COMP_CWORD:${COMP_WORDS[1]}" in
     1:*)
       COMPREPLY=($(compgen -W "$_SENV_CMDS" -- "$cur")) ;;
-    2:decode|2:load|2:set|2:unset|2:edit|2:rekey)
+    2:decode|2:load|2:set|2:unset|2:edit|2:rotate|2:rekey)
       IFS=$'\n'
       COMPREPLY=($(compgen -d -- "$cur"; compgen -f -X '!*.secure' -- "$cur"))
       [ ${#COMPREPLY[@]} -eq 0 ] && COMPREPLY=($(compgen -f -- "$cur")) ;;
@@ -770,7 +1018,9 @@ _senv_zsh_complete() {
   local -a cmds
   cmds=(
     'setup:installation, shell, dépendances, clé YubiKey'
-    'setup-key:crée une clé age sur la YubiKey'
+    'create-new-encryption-key:nouvelle clé post-quantique, devient la clé principale'
+    'setup-key:alias de create-new-encryption-key'
+    'remove-encryption-key:liste les clés et supprime celle choisie'
     'register:enregistre l'\''identité et le destinataire'
     'init:chiffre un .env en clair'
     'decode:déchiffre vers un .env en clair'
@@ -778,7 +1028,8 @@ _senv_zsh_complete() {
     'set:charge les variables dans le shell courant (alias de load)'
     'unset:supprime ces variables du shell courant'
     'edit:édite dans vim, rechiffre, propose de charger'
-    'rekey:rechiffre vers la clé actuelle'
+    'rotate:rechiffre le fichier avec la clé principale'
+    'rekey:alias de rotate'
     'version:affiche la version'
     'help:aide'
   )
@@ -787,7 +1038,7 @@ _senv_zsh_complete() {
     return
   fi
   case "$words[2]" in
-    load|set|unset|edit|rekey) (( CURRENT == 3 )) && _files -g '*.secure(D)' ;;
+    load|set|unset|edit|rotate|rekey) (( CURRENT == 3 )) && _files -g '*.secure(D)' ;;
     decode)
       if (( CURRENT == 3 )); then _files -g '*.secure(D)'
       elif (( CURRENT == 4 )); then _files; fi ;;

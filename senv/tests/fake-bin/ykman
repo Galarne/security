@@ -1,0 +1,17 @@
+#!/bin/sh
+# Faux ykman pour les tests : 'piv certificates delete <slot hexa>' vide
+# la ligne correspondante de $FAKE_YK_STATE (slot 82 = ligne 1).
+# FAKE_YKMAN_FAIL=1     : toute commande échoue (clé de gestion refusée)
+# FAKE_YKMAN_NOKEYDEL=1 : 'piv keys delete' échoue (firmware < 5.7)
+[ -n "${FAKE_LOG:-}" ] && echo "ykman $*" >> "$FAKE_LOG/ykman.log"
+[ -n "${FAKE_YKMAN_FAIL:-}" ] && { echo "Error: wrong management key" >&2; exit 1; }
+[ "$1" = --device ] && shift 2
+case "$1 $2 $3" in
+  "piv certificates delete")
+    n=$(( 0x$4 - 0x81 ))
+    sed "${n}s/.*/-/" "$FAKE_YK_STATE" > "$FAKE_YK_STATE.tmp" && mv "$FAKE_YK_STATE.tmp" "$FAKE_YK_STATE" ;;
+  "piv keys delete")
+    [ -n "${FAKE_YKMAN_NOKEYDEL:-}" ] && { echo "Error: not supported" >&2; exit 1; }
+    exit 0 ;;
+  *) echo "ykman (fake): commande inconnue" >&2; exit 2 ;;
+esac

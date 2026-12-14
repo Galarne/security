@@ -23,7 +23,7 @@ bash senv/senv.sh setup
 - checks the dependencies (`age`, `age-plugin-yubikey`, `vim`) and offers to install the missing ones (`brew` on macOS, `winget` on Windows, `apt-get` / `dnf` / `pacman` / `zypper` on Linux);
 - installs `senv.sh` in `~/.config/senv/` (a symlink that follows `git pull`; a copy on Windows, so rerun `setup` after pulling);
 - sources it from `~/.bashrc` (and `~/.bash_profile` for login shells) and from `~/.zshrc` when zsh is used;
-- reuses an age key on the YubiKey, or creates one: touch required on every decryption, no PIN.
+- reuses a post-quantum age key on the YubiKey, or creates one: touch required on every decryption, no PIN. If the YubiKey only holds an older non post-quantum key, a new one is offered as main key, the old one still decrypts (see [Main key and rotation](#main-key-and-rotation)).
 
 Then open a new terminal.
 
@@ -34,20 +34,22 @@ Each project has its own encrypted file, `./.env.secure` by default:
 ```sh
 cd my-project
 senv init      # encrypt ./.env into ./.env.secure, then offer to wipe ./.env
-senv decode    # load the variables into the current shell
+senv load      # load the variables into the current shell
 senv edit      # decrypt, open in vim, re-encrypt
 ```
 
 | Command | Effect |
 |---------|--------|
 | `senv setup` | dependencies, installation, `~/.bashrc` / `~/.zshrc`, YubiKey key |
-| `senv setup-key [name]` | create an age key on the YubiKey (touch, no PIN), then `register` |
-| `senv register` | save the YubiKey identity and the age recipient |
+| `senv create-new-encryption-key [name]` | create a post-quantum age key on the YubiKey (touch, no PIN); it becomes the main key (`setup-key`: alias) |
+| `senv remove-encryption-key` | list the YubiKey age keys (technology, creation date, main key), then delete the chosen one (never the main key) |
+| `senv register` | save the YubiKey identities (decryption) and the main key (encryption) |
 | `senv init [.env] [output]` | encrypt a plaintext `.env` (default `./.env`) into `output` (default `.env.secure` next to the `.env`) |
-| `senv decode [file]` | decrypt and export the variables into the current shell |
+| `senv decode [file] [output]` | decrypt into a plaintext `.env` (default: next to the encrypted file) |
+| `senv load [file]` | decrypt and export the variables; offers to re-encrypt a file that does not use the main key |
 | `senv unset [file]` | decrypt and remove those variables from the current shell |
 | `senv edit [file]` | edit in vim, then re-encrypt (creates the file if missing) |
-| `senv rekey [file]` | re-encrypt for the current key (migration from an older key, PIN asked if needed) |
+| `senv rotate [file]` | re-encrypt the file with the main key (any YubiKey key decrypts, PIN asked if needed; `rekey`: alias) |
 | `senv version` | print the version |
 | `senv help` | help |
 
@@ -71,14 +73,32 @@ Escaped quotes (`\"`) inside a quoted value are not supported.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `SENV_DIR` | `~/.config/senv` | identity (`identity.txt`) and recipient (`recipients.txt`) |
+| `SENV_DIR` | `~/.config/senv` | all keys for decryption (`identity.txt`), main key (`recipients.txt`, `main-identity.txt`) |
+
+### Main key and rotation
+
+senv encrypts with a single **main key** (`recipients.txt`). The other "touch, no PIN" keys of the YubiKey are kept in `identity.txt` and still decrypt older files.
+
+Keys created before age-plugin-yubikey 0.6 (`age1yubikey1...`) are not post-quantum ([age-encryption.org/pq-warning](https://age-encryption.org/pq-warning)); age warns about them. New keys are hybrid ML-KEM-768 + P-256 (`age1tagpq1...`, `--type tagpq`). Requires age 1.3+ and age-plugin-yubikey 0.6+.
+
+```sh
+senv create-new-encryption-key   # new post-quantum key, becomes the main key; old keys still decrypt
+senv load                        # file not encrypted with the main key: message, then offers to re-encrypt it [Y/n]
+senv rotate [file]               # or re-encrypt one file explicitly (default ./.env.secure)
+```
+
+- A file is first decrypted with the main key only; age-plugin-yubikey skips a non-matching key without asking for a touch. If it does not match, the other keys are tried (second touch) and a message is shown.
+- `decode` and `unset` show the message; `edit` re-encrypts with the main key even without changes.
+- The previous version of a re-encrypted file is kept in `<file>.bak`.
+- Decommissioning: once all your files use the main key, `senv remove-encryption-key` lists the keys (post-quantum or not, creation date, main key) and deletes the chosen one with `ykman` (certificate, and the private key on firmware 5.7+), then runs `register`. Without `ykman`, it prints the commands to run. A deleted key can no longer decrypt anything: re-encrypt first.
+- The post-quantum part of a YubiKey hybrid key is stored sealed on the YubiKey; see the age-plugin-yubikey README for its local security trade-offs.
 
 ### Safeguards
 
 - `init` reads the `.env` in memory and offers to wipe it (overwritten with zeros, then deleted). Otherwise, keep it out of git (`.gitignore`).
 - `decode` and `unset` work in memory only: the plaintext is never written to disk, and its content is never evaluated as shell code.
 - `edit` uses a temporary file (in `/dev/shm` on Linux), with no swap, viminfo, backup or undo, wiped on exit, even on Ctrl-C.
-- `edit` and `rekey` keep the previous version in `<file>.bak`.
+- `edit`, `load` (re-encryption) and `rotate` keep the previous version in `<file>.bak`.
 
 ## scw-env
 
