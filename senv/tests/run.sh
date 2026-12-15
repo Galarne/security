@@ -1021,6 +1021,70 @@ t_remove_key_no_ykman() {
   assert_eq "$(cat "$T/yk_keys")" $'touch\npq2' "aucune clé supprimée"
 }
 
+t_usage_history() {
+  local w u
+  prep_rotation
+  w=$(cd "$W" && pwd -P) u=$CFG/usage.txt
+  mk_secure "$W/.env.secure" $'A=1\n'
+  mk_secure "$W/b.secure" $'B=2\n' pq2
+  IN=$'n\n'
+  sx 'senv load'
+  assert_rc 0
+  sx 'senv load b.secure'
+  assert_rc 0
+  assert_has "$(cat "$u")" "K|age1yubikeytouch|" "ancienne clé : dernière utilisation"
+  assert_has "$(cat "$u")" "K|age1tagpq1pq2|" "clé principale : dernière utilisation"
+  assert_eq "$(grep -c "^F|age1yubikeytouch|.*|$w/.env.secure\$" "$u")" "1" "fichier -> ancienne clé"
+  assert_eq "$(grep -c "^F|age1tagpq1pq2|.*|$w/b.secure\$" "$u")" "1" "fichier -> clé principale"
+  assert_mode "$u" "-rw-------"
+  sx 'senv load b.secure'
+  assert_eq "$(grep -c '^K|age1tagpq1pq2|' "$u")" "1" "une ligne par clé"
+
+  # Refus du rechiffrement puis de la suppression : fichier signalé
+  IN=$'1\nn\nn\n'
+  sx 'senv remove-encryption-key'
+  assert_rc 1
+  assert_has "$ERR" "dernière utilisation ici : 2" "date affichée"
+  assert_has "$ERR" "encore chiffrés avec 'touch'" "fichiers listés"
+  assert_has "$ERR" "$w/.env.secure" "chemin listé"
+  assert_not_has "$ERR" "$w/b.secure" "fichier de la clé principale non listé"
+  assert_has "$ERR" "ATTENTION" "avertissement"
+  assert_eq "$(cat "$T/yk_keys")" $'touch\npq2' "aucune clé supprimée"
+
+  # Rechiffrement accepté puis suppression
+  IN=$'1\no\no\n'
+  sx 'senv remove-encryption-key'
+  assert_rc 0
+  assert_eq "$(sed -n 2p "$W/.env.secure")" "-> mlkem768p256tag age1tagpq1pq2" "rechiffré avant suppression"
+  assert_has "$ERR" "aucun fichier connu de cette machine" "plus aucun fichier"
+  assert_eq "$(grep -c "^F|age1tagpq1pq2|.*|$w/.env.secure\$" "$u")" "1" "historique mis à jour"
+  assert_eq "$(cat "$T/yk_keys")" $'-\npq2' "clé supprimée"
+}
+
+t_usage_no_trace() {
+  prep_rotation
+  IN=$'1\nn\n'
+  sx 'senv remove-encryption-key'
+  assert_rc 1
+  assert_has "$ERR" "dernière utilisation ici : aucune trace" "jamais utilisée"
+  assert_has "$ERR" "aucune trace d'utilisation de cette clé sur cette machine" "avertissement"
+}
+
+t_usage_init_rotate() {
+  local w
+  prep_rotation
+  w=$(cd "$W" && pwd -P)
+  printf 'A=1\n' > "$W/.env"
+  IN=$'n\n'
+  sx 'senv init'
+  assert_eq "$(grep -c "^F|age1tagpq1pq2|.*|$w/.env.secure\$" "$CFG/usage.txt")" "1" "init noté"
+  mk_secure "$W/c.secure" $'C=3\n'
+  sx 'senv rotate c.secure'
+  assert_rc 0
+  assert_has "$(cat "$CFG/usage.txt")" "K|age1yubikeytouch|" "rotate : ancienne clé notée"
+  assert_eq "$(grep -c "^F|age1tagpq1pq2|.*|$w/c.secure\$" "$CFG/usage.txt")" "1" "rotate : fichier -> clé principale"
+}
+
 t_setup_existing_legacy() {
   TSHELL=/bin/bash
   IN=$'o\n'

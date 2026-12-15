@@ -42,7 +42,7 @@ senv edit      # decrypt, open in vim, re-encrypt
 |---------|--------|
 | `senv setup` | dependencies, installation, `~/.bashrc` / `~/.zshrc`, YubiKey key |
 | `senv create-new-encryption-key [name]` | create a post-quantum age key on the YubiKey (touch, no PIN); it becomes the main key (`setup-key`: alias) |
-| `senv remove-encryption-key` | list the YubiKey age keys (technology, creation date, main key), then delete the chosen one (never the main key) |
+| `senv remove-encryption-key` | list the YubiKey age keys (technology, creation date, last use on this machine, main key), offer to re-encrypt the known files still using the chosen one, then delete it (never the main key) |
 | `senv register` | save the YubiKey identities (decryption) and the main key (encryption) |
 | `senv init [.env] [output]` | encrypt a plaintext `.env` (default `./.env`) into `output` (default `.env.secure` next to the `.env`) |
 | `senv decode [file] [output]` | decrypt into a plaintext `.env` (default: next to the encrypted file) |
@@ -73,7 +73,7 @@ Escaped quotes (`\"`) inside a quoted value are not supported.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `SENV_DIR` | `~/.config/senv` | all keys for decryption (`identity.txt`), main key (`recipients.txt`, `main-identity.txt`) |
+| `SENV_DIR` | `~/.config/senv` | all keys for decryption (`identity.txt`), main key (`recipients.txt`, `main-identity.txt`), local usage history (`usage.txt`) |
 
 ### Main key and rotation
 
@@ -90,7 +90,8 @@ senv rotate [file]               # or re-encrypt one file explicitly (default ./
 - A file is first decrypted with the main key only; age-plugin-yubikey skips a non-matching key without asking for a touch. If it does not match, the other keys are tried (second touch) and a message is shown.
 - `decode` and `unset` show the message; `edit` re-encrypts with the main key even without changes.
 - The previous version of a re-encrypted file is kept in `<file>.bak`.
-- Decommissioning: once all your files use the main key, `senv remove-encryption-key` lists the keys (post-quantum or not, creation date, main key) and deletes the chosen one with `ykman` (certificate, and the private key on firmware 5.7+), then runs `register`. Without `ykman`, it prints the commands to run. A deleted key can no longer decrypt anything: re-encrypt first.
+- Usage history: every successful decryption or encryption is recorded in `$SENV_DIR/usage.txt` (no secret): last use of each key, and last key seen for each file (absolute path).
+- Decommissioning: `senv remove-encryption-key` lists the keys (post-quantum or not, creation date, last use on this machine, main key). For the chosen key, it lists the files of this machine still encrypted with it and offers to re-encrypt them, warns if some remain or if the key has never been used here (check your other machines), then deletes it with `ykman` (certificate, and the private key on firmware 5.7+) and runs `register`. Without `ykman`, it prints the commands to run. A deleted key can no longer decrypt anything: the history only knows the files used on this machine.
 - The post-quantum part of a YubiKey hybrid key is stored sealed on the YubiKey; see the age-plugin-yubikey README for its local security trade-offs.
 
 ### Safeguards

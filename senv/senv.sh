@@ -1,5 +1,5 @@
 # senv : .env chiffré avec age + YubiKey (age-plugin-yubikey)
-# Version 0.7
+# Version 0.8
 #
 # Compatible bash 3.2+ et zsh : Linux, macOS, Windows (Git Bash / MSYS2), WSL.
 # Autocomplétion des commandes et des fichiers en bash et en zsh.
@@ -39,10 +39,12 @@
 #                identity.txt       toutes les clés (déchiffrement)
 #                main-identity.txt  la clé principale (déchiffrement)
 #                recipients.txt     la clé principale (chiffrement)
+#                usage.txt          historique local : dernière utilisation de
+#                                   chaque clé, clé de chaque fichier (aucun secret)
 
 # Version affichée au début de chaque commande (permet de vérifier
 # que la mise à jour a bien été prise en compte).
-SENV_VERSION=0.7
+SENV_VERSION=0.8
 
 # Chemin de ce fichier et mode de chargement : sourcé (fonction senv dans le
 # shell) ou exécuté directement (bash senv.sh setup).
@@ -96,7 +98,7 @@ senv() {
     load|set)  _senv_set "$file" "$cfg" "$rcp" ;;
     unset)     _senv_unset "$file" "$cfg" ;;
     edit)      _senv_edit_load "$file" "$cfg" "$rcp" ;;
-    rotate|rekey) _senv_rekey "$file" "$rcp" ;;
+    rotate|rekey) _senv_rekey "$file" "$cfg" "$rcp" ;;
     remove-encryption-key) _senv_remove_key "$cfg" "$id" "$rcp" ;;
   esac
 }
@@ -114,8 +116,11 @@ Clé principale (une seule clé chiffre, les autres déchiffrent encore) :
                           crée une clé post-quantique sur la YubiKey (toucher,
                           sans PIN), qui devient la clé principale
   setup-key [nom]         alias de create-new-encryption-key
-  remove-encryption-key   liste les clés (techno, date de création) et supprime
-                          celle choisie de la YubiKey (sauf la clé principale)
+  remove-encryption-key   liste les clés (techno, date de création, dernière
+                          utilisation sur cette machine) et supprime celle
+                          choisie de la YubiKey (sauf la clé principale) ;
+                          propose d'abord de rechiffrer les fichiers connus
+                          qui l'utilisent encore
   rotate [fichier]        rechiffre le fichier avec la clé principale
   rekey [fichier]         alias de rotate
 
@@ -494,8 +499,8 @@ _senv_key_table() {
 # Sans le certificat, age-plugin-yubikey n'utilise plus la clé ; la clé
 # privée est effacée aussi si la YubiKey le permet (firmware 5.7+).
 _senv_remove_key() (
-  cfg=$1 id=$2 rcp=$3
-  main=$(grep '^age1' "$rcp" 2>/dev/null | tr -d '\r' | head -n 1)
+  cfg=$1 id=$2 rcp=$3 u="$1/usage.txt"
+  main=$(_senv_main_key "$rcp")
   list=$(age-plugin-yubikey --list | _senv_key_table) || exit 1
   [ -n "$list" ] || { echo "senv: aucune clé age sur la YubiKey" >&2; exit 1; }
 
@@ -509,8 +514,10 @@ _senv_remove_key() (
     esac
     mark=
     [ "$key" = "$main" ] && mark="  [clé principale]"
-    printf '  %d. %s - %s - créée : %s - slot %s%s\n' \
-      "$n" "${name:-sans nom}" "$tech" "${cr:-date inconnue}" "$slot" "$mark" >&2
+    last=$(SENV_K=$key awk -F'|' '$1 == "K" && $2 == ENVIRON["SENV_K"] { print $3 }' "$u" 2>/dev/null)
+    printf '  %d. %s - %s - créée : %s - slot %s%s\n      dernière utilisation ici : %s\n' \
+      "$n" "${name:-sans nom}" "$tech" "${cr:-date inconnue}" "$slot" "$mark" \
+      "${last:-aucune trace}" >&2
   done <<EOF
 $list
 EOF
@@ -531,6 +538,31 @@ EOF
   fi
 
   hex=$(printf '%x' $((0x81 + slot)))
+
+  # Fichiers de cette machine dont la dernière clé connue est celle-ci
+  # (historique usage.txt) : rechiffrement proposé avant la suppression.
+  files=$(_senv_files_of "$u" "$key")
+  if [ -n "$files" ]; then
+    echo "senv: fichiers de cette machine encore chiffrés avec '${name:-sans nom}' :" >&2
+    printf '%s\n' "$files" | sed 's/^/      /' >&2
+    if _senv_ask "les rechiffrer maintenant avec la clé principale ?" o; then
+      while IFS= read -r p <&4; do
+        _senv_rekey "$p" "$cfg" "$rcp"
+      done 4<<EOF
+$files
+EOF
+      files=$(_senv_files_of "$u" "$key")
+    fi
+  fi
+  if [ -n "$files" ]; then
+    echo "senv: ATTENTION, ces fichiers deviendront illisibles :" >&2
+    printf '%s\n' "$files" | sed 's/^/      /' >&2
+  elif [ -z "$(SENV_K=$key awk -F'|' '$1 == "K" && $2 == ENVIRON["SENV_K"]' "$u" 2>/dev/null)" ]; then
+    echo "senv: aucune trace d'utilisation de cette clé sur cette machine." >&2
+    echo "      Vérifiez vos autres machines et dépôts avant de la supprimer." >&2
+  else
+    echo "senv: aucun fichier connu de cette machine n'utilise encore cette clé." >&2
+  fi
   echo "senv: les fichiers encore chiffrés avec '${name:-sans nom}' ne pourront plus être" >&2
   echo "      déchiffrés : rechiffrez-les avant (senv load ou senv rotate [fichier])." >&2
   _senv_ask "supprimer définitivement '${name:-sans nom}' (slot PIV $hex) ?" n ||
@@ -641,12 +673,91 @@ _senv_import() (
   }
   mv -f "$out.new" "$out" || exit 1
   echo "senv: $src -> $out" >&2
+  _senv_used "$(dirname "$rcp")" "$(_senv_main_key "$rcp")" "$out"
 
   if _senv_ask "effacer $src (en clair) ?" n; then
     _senv_wipe "$src" && echo "senv: $src effacé" >&2
   else
     echo "senv: pensez à ne pas versionner $src (.gitignore)" >&2
   fi
+)
+
+# Historique local ($cfg/usage.txt, aucun secret), mis à jour à chaque
+# déchiffrement et chiffrement réussi :
+#   K|destinataire|date          dernière utilisation de la clé
+#   F|destinataire|date|chemin   dernière clé connue pour ce fichier
+# Sert à remove-encryption-key. Un échec d'écriture n'est jamais bloquant.
+_senv_used() (
+  cfg=$1 key=$2 f=$3
+  [ -n "$key" ] && [ -d "$cfg" ] || exit 0
+  umask 077
+  u="$cfg/usage.txt"
+  d=$(date '+%Y-%m-%d %H:%M')
+  p="$(cd "$(dirname "$f")" 2>/dev/null && pwd -P)/$(basename "$f")"
+  {
+    [ -f "$u" ] && SENV_K=$key SENV_P=$p awk -F'|' '
+      $1 == "K" && $2 == ENVIRON["SENV_K"] { next }
+      $1 == "F" && substr($0, length($1 $2 $3) + 4) == ENVIRON["SENV_P"] { next }
+      { print }' "$u"
+    printf 'K|%s|%s\n' "$key" "$d"
+    printf 'F|%s|%s|%s\n' "$key" "$d" "$p"
+  } > "$u.new" 2>/dev/null && mv -f "$u.new" "$u" 2>/dev/null
+  rm -f "$u.new"
+  exit 0
+)
+
+# Fichiers encore présents dont la dernière clé connue dans l'historique $1
+# est $2, un par ligne.
+_senv_files_of() {
+  local p
+  SENV_K=$2 awk -F'|' '$1 == "F" && $2 == ENVIRON["SENV_K"] {
+    print substr($0, length($1 $2 $3) + 4) }' "$1" 2>/dev/null |
+  while IFS= read -r p; do
+    [ -f "$p" ] && printf '%s\n' "$p"
+  done
+}
+
+# Destinataire (age1...) de la clé principale, lu dans recipients.txt ($1).
+_senv_main_key() {
+  grep '^age1' "$1" 2>/dev/null | tr -d '\r' | head -n 1
+}
+
+# Destinataire (age1...) du bloc d'identité $1, retrouvé dans --list par
+# sa ligne '# Serial: ..., Slot: ...' (--identity ne le donne pas toujours).
+_senv_id_key() {
+  local ser
+  ser=$(printf '%s\n' "$1" | grep 'Serial:')
+  age-plugin-yubikey --list 2>/dev/null | _senv_pick "" "$ser" |
+    grep '^age1' | tr -d '\r' | head -n 1
+}
+
+# Déchiffre $1 sur la sortie standard en essayant une à une les clés du
+# fichier d'identités $2 : age-plugin-yubikey écarte sans toucher ni PIN une
+# clé qui ne correspond pas, on sait donc laquelle a servi (notée dans
+# l'historique de $3). Retour : 0 ou 1.
+_senv_dec_each() (
+  f=$1 ids=$2 cfg=$3 i=0
+  one=$(mktemp "$(_senv_tmpdir)/senv.XXXXXXXX") || exit 1
+  trap 'rm -f "$one"' EXIT
+  trap 'exit 130' INT TERM HUP
+  while :; do
+    i=$((i + 1))
+    blk=$(SENV_N=$i awk '
+      /^[[:space:]]*$/ { next }
+      { blk = blk $0 "\n" }
+      !/^#/ { if (++n == ENVIRON["SENV_N"] + 0) { printf "%s", blk; exit } blk = "" }' "$ids")
+    [ -n "$blk" ] || break
+    printf '%s\n' "$blk" > "$one" || exit 1
+    { e=$(age -d -i "$one" "$f" 2>&1 >&3 3>&-); } 3>&1
+    rc=$?
+    case $e in *"no identity matched"*) continue ;; esac
+    [ -n "$e" ] && printf '%s\n' "$e" >&2
+    [ $rc -eq 0 ] || exit 1
+    _senv_used "$cfg" "$(_senv_id_key "$blk")" "$f"
+    exit 0
+  done
+  echo "senv: aucune clé de la YubiKey ne déchiffre $f" >&2
+  exit 1
 )
 
 # Déchiffre $1 sur la sortie standard, d'abord avec la clé principale seule
@@ -657,12 +768,12 @@ _senv_import() (
 # La sortie d'erreur de age est capturée (pas le clair, qui part sur le
 # descripteur 3 = sortie standard) pour reconnaitre "no identity matched".
 _senv_age_dec() {
-  local f=$1 m="$2/main-identity.txt" all="$2/identity.txt" e rc
+  local f=$1 cfg=$2 m="$2/main-identity.txt" all="$2/identity.txt" e rc
   [ -r "$all" ] || { echo "senv: $all absent, lancez 'senv register'" >&2; return 1; }
   echo "senv: touchez la YubiKey..." >&2
   if [ ! -r "$m" ]; then
     echo "senv: clé principale non enregistrée, lancez 'senv register'" >&2
-    age -d -i "$all" "$f" || return 1
+    _senv_dec_each "$f" "$all" "$cfg" || return 1
     return 0
   fi
   { e=$(age -d -i "$m" "$f" 2>&1 >&3 3>&-); } 3>&1
@@ -671,11 +782,12 @@ _senv_age_dec() {
     *"no identity matched"*) ;;
     *)
       [ -n "$e" ] && printf '%s\n' "$e" >&2
-      [ $rc -eq 0 ] && return 0
-      return 1 ;;
+      [ $rc -eq 0 ] || return 1
+      _senv_used "$cfg" "$(_senv_main_key "$cfg/recipients.txt")" "$f"
+      return 0 ;;
   esac
   echo "senv: $f n'utilise pas la clé principale : ancienne clé, touchez à nouveau la YubiKey..." >&2
-  age -d -i "$all" "$f" || return 1
+  _senv_dec_each "$f" "$all" "$cfg" || return 1
   return 3
 }
 
@@ -691,6 +803,7 @@ _senv_reencrypt() (
   }
   cp -f "$f" "$f.bak" && mv -f "$f.new" "$f" || exit 1
   echo "senv: $f rechiffré avec la clé principale (ancienne version : $f.bak)" >&2
+  _senv_used "$(dirname "$rcp")" "$(_senv_main_key "$rcp")" "$f"
 )
 
 # Déchiffre un .env.secure vers un .env en clair (inverse de init).
@@ -962,6 +1075,7 @@ _senv_edit() (
     [ -f "$f" ] && cp -f "$f" "$f.bak"
     mv -f "$f.new" "$f" || exit 1
     echo "senv: $f rechiffré (ancienne version : $f.bak)" >&2
+    _senv_used "$cfg" "$(_senv_main_key "$rcp")" "$f" 3>&-
   fi
 
   if [ -n "$load" ] && _senv_ask "charger les variables dans le shell courant ?" o; then
@@ -972,9 +1086,10 @@ _senv_edit() (
 
 # rotate / rekey : rechiffre un fichier avec la clé principale en le
 # déchiffrant avec toutes les clés de la YubiKey (y compris une ancienne clé
-# avec PIN). Le clair ne transite que par un pipe.
+# avec PIN). Le clair ne transite que par un pipe. Les clés sont essayées
+# une à une pour noter dans l'historique celle qui déchiffrait le fichier.
 _senv_rekey() (
-  f=$1 rcp=$2
+  f=$1 cfg=$2 rcp=$3
   umask 077
   set -o pipefail
   [ -f "$f" ] || { echo "senv: $f introuvable" >&2; exit 1; }
@@ -986,12 +1101,13 @@ _senv_rekey() (
   age-plugin-yubikey --identity > "$all" || exit 1
 
   echo "senv: PIN éventuel (ancienne clé), puis touchez la YubiKey..." >&2
-  age -d -i "$all" "$f" | age -R "$rcp" -o "$f.new" || {
+  _senv_dec_each "$f" "$all" "$cfg" | age -R "$rcp" -o "$f.new" || {
     echo "senv: échec du rechiffrement" >&2; exit 1
   }
   cp -f "$f" "$f.bak"
   mv -f "$f.new" "$f" || exit 1
   echo "senv: $f rechiffré avec la clé principale (ancienne version : $f.bak)" >&2
+  _senv_used "$cfg" "$(_senv_main_key "$rcp")" "$f"
 )
 
 # Autocomplétion bash : commandes, puis fichiers (.env.secure et dossiers
