@@ -1,8 +1,14 @@
 #!/bin/sh
 # Faux age pour les tests. "Chiffre" en rot13 (lettres et chiffres) précédé
-# d'un en-tête 'FAKE-AGE <destinataire>' ; ne déchiffre que si le fichier
-# d'identité contient l'identité correspondant à ce destinataire :
-#   age1yubikeytouch  <->  AGE-PLUGIN-YUBIKEY-1TOUCH
+# d'un en-tête age réduit :
+#   age-encryption.org/v1
+#   -> <stanza> <destinataire>
+#   --- fake
+# stanza : mlkem768p256tag pour un destinataire post-quantique (age1tagpq1...),
+# piv-p256 sinon. Ne déchiffre que si le fichier d'identité contient
+# l'identité correspondant à ce destinataire :
+#   age1yubikeytouch / age1tagpq1pq3  <->  AGE-PLUGIN-YUBIKEY-1TOUCH / -1PQ3
+# Comme le vrai age : refuse de mélanger destinataires PQ et non PQ.
 # FAKE_AGE_FAIL=1       : échec immédiat
 # FAKE_AGE_FAIL=partial : écrit une sortie partielle puis échoue
 dec=0 key= out= in=
@@ -25,16 +31,24 @@ esac
 rot() { tr 'A-Za-z0-9' 'N-ZA-Mn-za-m5-90-4'; }
 if [ $dec = 1 ]; then
   [ -r "$in" ] || { echo "age: entrée illisible" >&2; exit 1; }
-  hdr=$(head -n 1 "$in")
-  case $hdr in "FAKE-AGE age1yubikey"*) ;; *) echo "age: pas un fichier age" >&2; exit 1 ;; esac
-  r=${hdr#FAKE-AGE age1yubikey}
+  [ "$(head -n 1 "$in")" = "age-encryption.org/v1" ] || { echo "age: pas un fichier age" >&2; exit 1; }
+  r=$(sed -n '2s/^-> [^ ]* //p' "$in")
+  case $r in
+    age1yubikey*) r=${r#age1yubikey} ;;
+    age1tagpq1*)  r=${r#age1tagpq1} ;;
+    *) echo "age: en-tête invalide" >&2; exit 1 ;;
+  esac
   idl="AGE-PLUGIN-YUBIKEY-1$(printf '%s' "$r" | tr a-z A-Z)"
   grep -qx "$idl" "$key" || { echo "age: no identity matched any of the recipients" >&2; exit 1; }
-  if [ -n "$out" ]; then sed 1d "$in" | rot > "$out"; else sed 1d "$in" | rot; fi
+  if [ -n "$out" ]; then sed 1,3d "$in" | rot > "$out"; else sed 1,3d "$in" | rot; fi
 else
-  r=$(grep -m1 '^age1yubikey' "$key") || { echo "age: aucun destinataire" >&2; exit 1; }
+  r=$(grep -m1 '^age1' "$key") || { echo "age: aucun destinataire" >&2; exit 1; }
+  if grep -q '^age1tagpq1' "$key" && grep '^age1' "$key" | grep -qv '^age1tagpq1'; then
+    echo "age: incompatible recipients: can't mix post-quantum and classic recipients" >&2; exit 1
+  fi
+  case $r in age1tagpq1*) st=mlkem768p256tag ;; *) st=piv-p256 ;; esac
   if [ -n "$in" ]; then data=$(rot < "$in"; echo x); else data=$(rot; echo x); fi
   data=${data%x}
-  if [ -n "$out" ]; then printf 'FAKE-AGE %s\n%s' "$r" "$data" > "$out"
-  else printf 'FAKE-AGE %s\n%s' "$r" "$data"; fi
+  if [ -n "$out" ]; then printf 'age-encryption.org/v1\n-> %s %s\n--- fake\n%s' "$st" "$r" "$data" > "$out"
+  else printf 'age-encryption.org/v1\n-> %s %s\n--- fake\n%s' "$st" "$r" "$data"; fi
 fi

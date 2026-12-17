@@ -83,17 +83,20 @@ rot() { tr 'A-Za-z0-9' 'N-ZA-Mn-za-m5-90-4'; }
 # mk_secure fichier contenu [clé]   (clé : touch, pin...)
 mk_secure() {
   mkdir -p "$(dirname "$1")"
-  { echo "FAKE-AGE age1yubikey${3:-touch}"; printf '%s' "$2" | rot; } > "$1"
+  local k=${3:-touch} r st=piv-p256
+  case $k in pq*) r=age1tagpq1$k st=mlkem768p256tag ;; *) r=age1yubikey$k ;; esac
+  { printf 'age-encryption.org/v1\n-> %s %s\n--- fake\n' "$st" "$r"; printf '%s' "$2" | rot; } > "$1"
 }
 
 # Contenu en clair d'un fichier chiffré
-dec_secure() { sed 1d "$1" | rot; }
+dec_secure() { sed 1,3d "$1" | rot; }
 
 # Identité et destinataire déjà enregistrés (clé toucher sans PIN)
 prep_keys() {
   mkdir -p "$CFG"
   echo AGE-PLUGIN-YUBIKEY-1TOUCH > "$CFG/identity.txt"
   echo age1yubikeytouch > "$CFG/recipients.txt"
+  echo AGE-PLUGIN-YUBIKEY-1TOUCH > "$CFG/main-identity.txt"
 }
 
 # ---------------------------------------------------------------------------
@@ -238,9 +241,10 @@ t_setup_key() {
   IN=$'o\n'
   sx 'senv setup-key'
   assert_rc 0
+  assert_has "$(cat "$T/log/yk.log")" "--type tagpq --name senv-" "clé PQ"
   assert_has "$(cat "$T/log/yk.log")" "--touch-policy always --pin-policy never" "politiques de la clé"
-  assert_has "$(cat "$T/yk_keys")" "touch3" "clé créée"
-  assert_has "$(cat "$CFG/identity.txt")" "AGE-PLUGIN-YUBIKEY-1TOUCH3" "register après création"
+  assert_has "$(cat "$T/yk_keys")" "pq3" "clé PQ créée"
+  assert_has "$(cat "$CFG/identity.txt")" "AGE-PLUGIN-YUBIKEY-1PQ3" "register après création"
 }
 
 t_setup_key_abort() {
@@ -670,7 +674,7 @@ t_rekey() {
   cp "$W/.env.secure" "$T/orig"
   sx 'senv rekey'
   assert_rc 0
-  assert_eq "$(head -n 1 "$W/.env.secure")" "FAKE-AGE age1yubikeytouch" "chiffré pour la clé sans PIN"
+  assert_eq "$(sed -n 2p "$W/.env.secure")" "-> piv-p256 age1yubikeytouch" "chiffré pour la clé sans PIN"
   assert_eq "$(dec_secure "$W/.env.secure")" "A=ancienne" "contenu conservé"
   assert_same_file "$W/.env.secure.bak" "$T/orig" "sauvegarde .bak"
   assert_nofile "$W/.env.secure.new"
@@ -730,8 +734,8 @@ t_setup_new_key() {
   IN=$'o\n'
   sx 'senv setup'
   assert_rc 0
-  assert_has "$(cat "$T/yk_keys")" "touch2" "clé créée"
-  assert_has "$(cat "$CFG/identity.txt")" "AGE-PLUGIN-YUBIKEY-1TOUCH2" "clé enregistrée"
+  assert_has "$(cat "$T/yk_keys")" "pq2" "clé PQ créée"
+  assert_has "$(cat "$CFG/identity.txt")" "AGE-PLUGIN-YUBIKEY-1PQ2" "clé enregistrée"
 }
 
 t_setup_no_yubikey() {
@@ -768,7 +772,7 @@ t_completion() {
     sx 'COMP_WORDS=(senv s); COMP_CWORD=1; _senv_bash_complete; echo "${COMPREPLY[*]}"'
     assert_eq "$OUT" "setup setup-key set" "plusieurs commandes"
     local c
-    for c in decode load set unset edit rekey; do
+    for c in decode load set unset edit rotate rekey; do
       sx "COMP_WORDS=(senv $c ''); COMP_CWORD=2; _senv_bash_complete; printf '%s\n' \"\${COMPREPLY[@]}\" | sort"
       assert_eq "$OUT" $'a.env.secure\nsub' "fichiers .secure pour $c"
     done
@@ -790,6 +794,329 @@ t_zsh_options_restored() {
   mk_secure "$W/.env.secure" $'A=1\n'
   sx 'before=$(setopt); senv load; after=$(setopt); [ "$before" = "$after" ] && echo same || { echo diff; diff <(echo "$before") <(echo "$after"); }; echo "$A"'
   assert_eq "$OUT" $'same\n1' "options zsh restaurées, export conservé"
+}
+
+# ---------------------------------------------------------------------------
+# Clé principale, rotation, post-quantique
+
+t_register_main_choice() {
+  printf 'touch\npin\npq3\n' > "$T/yk_keys"
+  sx 'senv register'
+  assert_rc 0
+  assert_eq "$(grep -v '^#' "$CFG/identity.txt" | grep .)" $'AGE-PLUGIN-YUBIKEY-1TOUCH\nAGE-PLUGIN-YUBIKEY-1PQ3' \
+    "identité : toutes les clés toucher sans PIN"
+  assert_eq "$(grep -v '^#' "$CFG/recipients.txt" | grep .)" "age1tagpq1pq3" "clé principale : la clé PQ"
+  assert_eq "$(grep -v '^#' "$CFG/main-identity.txt" | grep .)" "AGE-PLUGIN-YUBIKEY-1PQ3" "identité principale"
+  assert_mode "$CFG/main-identity.txt" "-rw-------"
+  echo pq4 >> "$T/yk_keys"
+  sx 'senv register'
+  assert_eq "$(grep -v '^#' "$CFG/recipients.txt" | grep .)" "age1tagpq1pq3" "clé principale conservée"
+  printf 'touch\npin\npq4\n' > "$T/yk_keys"
+  sx 'senv register'
+  assert_eq "$(grep -v '^#' "$CFG/recipients.txt" | grep .)" "age1tagpq1pq4" "clé principale absente : dernière PQ"
+}
+
+t_pick_slots() {
+  sx 'printf "#  Serial: 1, Slot: 1\nAGE-A\n\n#  Serial: 1, Slot: 10\nAGE-B\n" | _senv_pick "" "#  Serial: 1, Slot: 10"'
+  assert_eq "$(printf '%s\n' "$OUT" | grep -v '^#' | grep .)" "AGE-B" "Slot 10 ne correspond pas à Slot 1"
+}
+
+t_new_key() {
+  printf 'touch\npq2\n' > "$T/yk_keys"
+  sx 'senv register'
+  IN=$'o\n'
+  sx 'senv create-new-encryption-key'
+  assert_rc 0
+  assert_has "$(cat "$T/log/yk.log")" "--type tagpq --name senv-$(date +%Y%m%d) --touch-policy always --pin-policy never" "clé PQ, nom daté"
+  assert_eq "$(grep -v '^#' "$CFG/recipients.txt" | grep .)" "age1tagpq1pq3" "nouvelle clé principale"
+  assert_eq "$(grep -v '^#' "$CFG/main-identity.txt" | grep .)" "AGE-PLUGIN-YUBIKEY-1PQ3" "nouvelle identité principale"
+  assert_eq "$(grep -v '^#' "$CFG/identity.txt" | grep .)" $'AGE-PLUGIN-YUBIKEY-1TOUCH\nAGE-PLUGIN-YUBIKEY-1PQ2\nAGE-PLUGIN-YUBIKEY-1PQ3' \
+    "anciennes clés gardées pour déchiffrer"
+  IN=$'o\n'
+  sx 'senv create-new-encryption-key cle2'
+  assert_has "$(cat "$T/log/yk.log")" "--name cle2" "nom donné"
+  assert_eq "$(grep -v '^#' "$CFG/recipients.txt" | grep .)" "age1tagpq1pq4" "rotation suivante"
+}
+
+t_new_key_abort() {
+  printf 'touch\npq2\n' > "$T/yk_keys"
+  sx 'senv register'
+  cp "$CFG/recipients.txt" "$T/orig"
+  IN=$'n\n'
+  sx 'senv create-new-encryption-key'
+  assert_rc 1
+  assert_same_file "$CFG/recipients.txt" "$T/orig" "clé principale inchangée"
+}
+
+# Bac à sable : clé principale pq2, ancienne clé touch
+prep_rotation() {
+  printf 'touch\npq2\n' > "$T/yk_keys"
+  sx 'senv register'
+}
+
+t_load_main_key() {
+  prep_rotation
+  mk_secure "$W/.env.secure" $'A=1\n' pq2
+  sx 'senv load && echo "$A"'
+  assert_eq "$OUT" "1" "chargé"
+  assert_not_has "$ERR" "clé principale" "aucun message"
+  assert_eq "$(grep -c 'dec=1' "$T/log/age.log")" "1" "un seul déchiffrement"
+}
+
+t_load_other_key_reencrypt() {
+  prep_rotation
+  mk_secure "$W/.env.secure" $'A=1\n'
+  cp "$W/.env.secure" "$T/orig"
+  IN=$'\n'
+  sx 'senv load && echo "$A"'
+  assert_rc 0
+  assert_eq "$OUT" "1" "chargé avec l'ancienne clé"
+  assert_has "$ERR" "n'utilise pas la clé principale" "message"
+  assert_has "$ERR" "rechiffrer .env.secure avec la clé principale ? [O/n]" "question, oui par défaut"
+  assert_eq "$(sed -n 2p "$W/.env.secure")" "-> mlkem768p256tag age1tagpq1pq2" "rechiffré avec la clé principale"
+  assert_eq "$(dec_secure "$W/.env.secure")" "A=1" "contenu conservé"
+  assert_same_file "$W/.env.secure.bak" "$T/orig" "ancienne version en .bak"
+  : > "$T/log/age.log"
+  sx 'senv load'
+  assert_not_has "$ERR" "clé principale" "plus de message ensuite"
+}
+
+t_load_other_key_no() {
+  prep_rotation
+  mk_secure "$W/.env.secure" $'A=1\n'
+  cp "$W/.env.secure" "$T/orig"
+  IN=$'n\n'
+  sx 'senv load && echo "$A"'
+  assert_rc 0
+  assert_eq "$OUT" "1" "chargé"
+  assert_same_file "$W/.env.secure" "$T/orig" "fichier inchangé"
+  assert_nofile "$W/.env.secure.bak"
+}
+
+t_load_other_key_encrypt_fail() {
+  prep_rotation
+  mk_secure "$W/.env.secure" $'A=1\n'
+  cp "$W/.env.secure" "$T/orig"
+  IN=$'o\n'
+  printf 'age1yubikeytouch\nage1tagpq1pq2\n' > "$CFG/recipients.txt"
+  sx 'senv load; echo "rc=$? $A"'
+  assert_eq "$OUT" "rc=1 1" "variables chargées, échec signalé"
+  assert_same_file "$W/.env.secure" "$T/orig" "fichier inchangé"
+  assert_nofile "$W/.env.secure.new"
+}
+
+t_load_no_key() {
+  prep_rotation
+  mk_secure "$W/.env.secure" $'A=1\n' autre
+  sx 'senv load'
+  assert_rc 1
+  assert_has "$ERR" "échec du déchiffrement"
+}
+
+t_load_without_main_identity() {
+  prep_keys
+  rm -f "$CFG/main-identity.txt"
+  mk_secure "$W/.env.secure" $'A=1\n'
+  sx 'senv load && echo "$A"'
+  assert_eq "$OUT" "1" "chargé"
+  assert_has "$ERR" "lancez 'senv register'" "conseil register"
+}
+
+t_decode_unset_other_key() {
+  prep_rotation
+  mk_secure "$W/.env.secure" $'A=1\n'
+  sx 'senv decode'
+  assert_rc 0
+  assert_eq "$(cat "$W/.env")" "A=1" "decode"
+  assert_has "$ERR" "n'utilise pas la clé principale" "message decode"
+  sx 'A=x; senv unset; echo "${A-vide}"'
+  assert_eq "$OUT" "vide" "unset"
+  assert_has "$ERR" "n'utilise pas la clé principale" "message unset"
+}
+
+t_edit_other_key() {
+  prep_rotation
+  mk_secure "$W/.env.secure" $'A=1\n'
+  IN=$'n\n'
+  sx 'senv edit'
+  assert_rc 0
+  assert_eq "$(sed -n 2p "$W/.env.secure")" "-> mlkem768p256tag age1tagpq1pq2" "rechiffré même sans changement"
+  assert_eq "$(dec_secure "$W/.env.secure")" "A=1" "contenu conservé"
+}
+
+t_rotate() {
+  prep_rotation
+  mk_secure "$W/.env.secure" $'A=1\n'
+  mk_secure "$W/sub/x.secure" $'B=2\n'
+  cp "$W/.env.secure" "$T/orig"
+  sx 'senv rotate'
+  assert_rc 0
+  assert_eq "$(sed -n 2p "$W/.env.secure")" "-> mlkem768p256tag age1tagpq1pq2" "rechiffré"
+  assert_eq "$(dec_secure "$W/.env.secure")" "A=1" "contenu conservé"
+  assert_same_file "$W/.env.secure.bak" "$T/orig" ".bak"
+  assert_eq "$(sed -n 2p "$W/sub/x.secure")" "-> piv-p256 age1yubikeytouch" "autres fichiers non touchés"
+  sx 'senv rotate sub/x.secure'
+  assert_rc 0
+  assert_eq "$(sed -n 2p "$W/sub/x.secure")" "-> mlkem768p256tag age1tagpq1pq2" "fichier en paramètre"
+}
+
+t_remove_key() {
+  prep_rotation
+  IN=$'1\no\n'
+  sx 'senv remove-encryption-key'
+  assert_rc 0
+  assert_has "$ERR" "1. touch - classique P-256, NON post-quantique - créée : Thu, 01 Jan 2026 00:00:00 +0000 - slot 1" "liste : clé classique"
+  assert_has "$ERR" "2. pq2 - post-quantique (ML-KEM-768 + P-256) - créée : Thu, 01 Jan 2026 00:00:00 +0000 - slot 2  [clé principale]" "liste : clé principale"
+  assert_has "$(cat "$T/log/ykman.log")" "ykman --device 12345678 piv certificates delete 82" "certificat supprimé"
+  assert_has "$(cat "$T/log/ykman.log")" "ykman --device 12345678 piv keys delete 82" "clé supprimée"
+  assert_eq "$(cat "$T/yk_keys")" $'-\npq2' "clé retirée de la YubiKey"
+  assert_eq "$(grep -v '^#' "$CFG/identity.txt" | grep .)" "AGE-PLUGIN-YUBIKEY-1PQ2" "identité mise à jour"
+  assert_eq "$(grep -v '^#' "$CFG/recipients.txt" | grep .)" "age1tagpq1pq2" "clé principale inchangée"
+}
+
+t_remove_key_refused() {
+  prep_rotation
+  IN=$'2\n'
+  sx 'senv remove-encryption-key'
+  assert_rc 1
+  assert_has "$ERR" "c'est la clé principale" "clé principale protégée"
+  IN=$'\n'
+  sx 'senv remove-encryption-key'
+  assert_rc 1
+  assert_has "$ERR" "abandon" "Entrée : abandon"
+  IN=$'9\n'
+  sx 'senv remove-encryption-key'
+  assert_rc 1
+  assert_has "$ERR" "numéro invalide" "numéro hors liste"
+  IN=$'1\nn\n'
+  sx 'senv remove-encryption-key'
+  assert_rc 1
+  assert_nofile "$T/log/ykman.log" "ykman jamais appelé"
+  assert_eq "$(cat "$T/yk_keys")" $'touch\npq2' "aucune clé supprimée"
+}
+
+t_remove_key_ykman_fail() {
+  prep_rotation
+  IN=$'1\no\n'
+  sx FAKE_YKMAN_FAIL=1 'senv remove-encryption-key'
+  assert_rc 1
+  assert_has "$ERR" "clé conservée"
+  assert_eq "$(cat "$T/yk_keys")" $'touch\npq2' "aucune clé supprimée"
+  IN=$'1\no\n'
+  sx FAKE_YKMAN_NOKEYDEL=1 'senv remove-encryption-key'
+  assert_rc 0
+  assert_has "$ERR" "clé privée non effacée" "firmware ancien signalé"
+  assert_eq "$(cat "$T/yk_keys")" $'-\npq2' "certificat supprimé"
+}
+
+t_remove_key_no_ykman() {
+  prep_rotation
+  mkdir -p "$T/nobin"
+  ln -s "$FAKEBIN/age" "$FAKEBIN/age-plugin-yubikey" "$FAKEBIN/vim" "$T/nobin/"
+  TPATH=$T/nobin:/usr/bin:/bin
+  IN=$'1\no\n'
+  sx 'senv remove-encryption-key'
+  assert_rc 1
+  assert_has "$ERR" "ykman --device 12345678 piv certificates delete 82" "commande manuelle"
+  assert_eq "$(cat "$T/yk_keys")" $'touch\npq2' "aucune clé supprimée"
+}
+
+t_usage_history() {
+  local w u
+  prep_rotation
+  w=$(cd "$W" && pwd -P) u=$CFG/usage.txt
+  mk_secure "$W/.env.secure" $'A=1\n'
+  mk_secure "$W/b.secure" $'B=2\n' pq2
+  IN=$'n\n'
+  sx 'senv load'
+  assert_rc 0
+  sx 'senv load b.secure'
+  assert_rc 0
+  assert_has "$(cat "$u")" "K|age1yubikeytouch|" "ancienne clé : dernière utilisation"
+  assert_has "$(cat "$u")" "K|age1tagpq1pq2|" "clé principale : dernière utilisation"
+  assert_eq "$(grep -c "^F|age1yubikeytouch|.*|$w/.env.secure\$" "$u")" "1" "fichier -> ancienne clé"
+  assert_eq "$(grep -c "^F|age1tagpq1pq2|.*|$w/b.secure\$" "$u")" "1" "fichier -> clé principale"
+  assert_mode "$u" "-rw-------"
+  sx 'senv load b.secure'
+  assert_eq "$(grep -c '^K|age1tagpq1pq2|' "$u")" "1" "une ligne par clé"
+
+  # Refus du rechiffrement puis de la suppression : fichier signalé
+  IN=$'1\nn\nn\n'
+  sx 'senv remove-encryption-key'
+  assert_rc 1
+  assert_has "$ERR" "dernière utilisation ici : 2" "date affichée"
+  assert_has "$ERR" "encore chiffrés avec 'touch'" "fichiers listés"
+  assert_has "$ERR" "$w/.env.secure" "chemin listé"
+  assert_not_has "$ERR" "$w/b.secure" "fichier de la clé principale non listé"
+  assert_has "$ERR" "ATTENTION" "avertissement"
+  assert_eq "$(cat "$T/yk_keys")" $'touch\npq2' "aucune clé supprimée"
+
+  # Rechiffrement accepté puis suppression
+  IN=$'1\no\no\n'
+  sx 'senv remove-encryption-key'
+  assert_rc 0
+  assert_eq "$(sed -n 2p "$W/.env.secure")" "-> mlkem768p256tag age1tagpq1pq2" "rechiffré avant suppression"
+  assert_has "$ERR" "aucun fichier connu de cette machine" "plus aucun fichier"
+  assert_eq "$(grep -c "^F|age1tagpq1pq2|.*|$w/.env.secure\$" "$u")" "1" "historique mis à jour"
+  assert_eq "$(cat "$T/yk_keys")" $'-\npq2' "clé supprimée"
+}
+
+t_usage_no_trace() {
+  prep_rotation
+  IN=$'1\nn\n'
+  sx 'senv remove-encryption-key'
+  assert_rc 1
+  assert_has "$ERR" "dernière utilisation ici : aucune trace" "jamais utilisée"
+  assert_has "$ERR" "aucune trace d'utilisation de cette clé sur cette machine" "avertissement"
+}
+
+t_usage_init_rotate() {
+  local w
+  prep_rotation
+  w=$(cd "$W" && pwd -P)
+  printf 'A=1\n' > "$W/.env"
+  IN=$'n\n'
+  sx 'senv init'
+  assert_eq "$(grep -c "^F|age1tagpq1pq2|.*|$w/.env.secure\$" "$CFG/usage.txt")" "1" "init noté"
+  mk_secure "$W/c.secure" $'C=3\n'
+  sx 'senv rotate c.secure'
+  assert_rc 0
+  assert_has "$(cat "$CFG/usage.txt")" "K|age1yubikeytouch|" "rotate : ancienne clé notée"
+  assert_eq "$(grep -c "^F|age1tagpq1pq2|.*|$w/c.secure\$" "$CFG/usage.txt")" "1" "rotate : fichier -> clé principale"
+}
+
+t_setup_existing_legacy() {
+  TSHELL=/bin/bash
+  IN=$'o\n'
+  sx 'senv setup'
+  assert_rc 0
+  assert_has "$ERR" "n'est pas post-quantique" "ancienne clé détectée"
+  assert_has "$(cat "$T/log/yk.log")" "--type tagpq --name senv --touch-policy" "clé PQ créée"
+  assert_eq "$(grep -v '^#' "$CFG/recipients.txt" | grep .)" "age1tagpq1pq3" "clé principale PQ"
+  assert_has "$(cat "$CFG/identity.txt")" "AGE-PLUGIN-YUBIKEY-1TOUCH" "ancienne clé gardée"
+}
+
+t_setup_reuse_pq() {
+  TSHELL=/bin/bash
+  printf 'touch\npq2\n' > "$T/yk_keys"
+  IN=$'o\n'
+  sx 'senv setup'
+  assert_rc 0
+  assert_has "$ERR" "clé age post-quantique" "clé PQ réutilisée"
+  assert_not_has "$(cat "$T/log/yk.log")" "--generate" "aucune clé créée"
+  assert_eq "$(grep -v '^#' "$CFG/recipients.txt" | grep .)" "age1tagpq1pq2" "clé principale"
+}
+
+t_init_pq() {
+  printf 'pq1\n' > "$T/yk_keys"
+  sx 'senv register'
+  printf 'A=1\n' > "$W/.env"
+  IN=$'n\n'
+  sx 'senv init'
+  assert_rc 0
+  assert_eq "$(sed -n 2p "$W/.env.secure")" "-> mlkem768p256tag age1tagpq1pq1" "init chiffre en PQ"
+  sx 'senv load && echo "$A"'
+  assert_eq "$OUT" "1" "load PQ"
 }
 
 # Dossier temporaire utilisé par senv (/dev/shm sous Linux)

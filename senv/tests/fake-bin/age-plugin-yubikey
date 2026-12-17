@@ -1,15 +1,27 @@
 #!/bin/sh
 # Fausse YubiKey pour les tests. Les clés sont listées dans $FAKE_YK_STATE,
-# une par ligne : touch* = PIN never + touch always, pin* = PIN once + touch cached.
+# une par ligne :
+#   touch* = non PQ (age1yubikey...), PIN never + touch always
+#   pin*   = non PQ (age1yubikey...), PIN once + touch cached
+#   pq*    = post-quantique hybride (age1tagpq1...), PIN never + touch always
+#   -      = slot vidé (clé supprimée par ykman)
+# --generate crée une clé pq* (type tagpq, défaut du vrai plugin 0.6),
+# touch* avec --type tag, pin* si les politiques ne sont pas never/always.
 # FAKE_YK_ABSENT=1   : aucune YubiKey branchée
 # FAKE_YK_GEN_FAIL=1 : --generate échoue (clé de gestion AES, par exemple)
 state=${FAKE_YK_STATE:?FAKE_YK_STATE non défini}
 [ -n "${FAKE_LOG:-}" ] && echo "yk $*" >> "$FAKE_LOG/yk.log"
 [ -n "${FAKE_YK_ABSENT:-}" ] && { echo "Error: no YubiKey detected" >&2; exit 1; }
+rcpt() { case $1 in pq*) echo "age1tagpq1$1" ;; *) echo "age1yubikey$1" ;; esac; }
+# block nom slot ligne-de-clé [destinataire] : le commentaire Recipient n'est
+# émis que pour --list, pour vérifier que senv reconnait une identité PQ
+# par son numéro de série + slot.
 block() {
-  case $1 in touch*) pin=Never touch=Always ;; *) pin=Once touch=Cached ;; esac
-  printf '#       Serial: 12345678, Slot: %s\n#         Name: %s\n#      Created: Thu, 01 Jan 2026 00:00:00 +0000\n#   PIN policy: %s\n# Touch policy: %s\n%s\n\n' \
-    "$2" "$1" "$pin" "$touch" "$3"
+  case $1 in pin*) pin=Once touch=Cached ;; *) pin=Never touch=Always ;; esac
+  printf '#       Serial: 12345678, Slot: %s\n#         Name: %s\n#      Created: Thu, 01 Jan 2026 00:00:00 +0000\n#   PIN policy: %s\n# Touch policy: %s\n' \
+    "$2" "$1" "$pin" "$touch"
+  [ -n "${4:-}" ] && printf '#    Recipient: %s\n' "$4"
+  printf '%s\n\n' "$3"
 }
 emit() {
   n=0
@@ -17,9 +29,10 @@ emit() {
   while read -r k; do
     [ -n "$k" ] || continue
     n=$((n + 1))
+    [ "$k" = - ] && continue
     K=$(printf '%s' "$k" | tr a-z A-Z)
     if [ "$1" = identity ]; then block "$k" $n "AGE-PLUGIN-YUBIKEY-1$K"
-    else block "$k" $n "age1yubikey$k"; fi
+    else block "$k" $n "$(rcpt "$k")" "$(rcpt "$k")"; fi
   done < "$state"
 }
 case ${1:-} in
@@ -27,14 +40,20 @@ case ${1:-} in
   --list|-l) emit list ;;
   --generate|-g)
     [ -n "${FAKE_YK_GEN_FAIL:-}" ] && { echo "Error: management key" >&2; exit 1; }
-    tp= pp=
+    tp= pp= ty=tagpq
     while [ $# -gt 0 ]; do
-      case $1 in --touch-policy) tp=$2; shift ;; --pin-policy) pp=$2; shift ;; esac
+      case $1 in
+        --touch-policy) tp=$2; shift ;;
+        --pin-policy) pp=$2; shift ;;
+        -t|--type) ty=$2; shift ;;
+      esac
       shift
     done
     n=$(( $(grep -c . "$state" 2>/dev/null || echo 0) + 1 ))
-    if [ "$tp" = always ] && [ "$pp" = never ]; then k=touch$n; else k=pin$n; fi
+    if [ "$tp" != always ] || [ "$pp" != never ]; then k=pin$n
+    elif [ "$ty" = tag ]; then k=touch$n
+    else k=pq$n; fi
     echo "$k" >> "$state"
-    echo "age1yubikey$k" ;;
+    rcpt "$k" ;;
   *) echo "usage: age-plugin-yubikey (fake)" >&2; exit 2 ;;
 esac
