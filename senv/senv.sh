@@ -20,7 +20,7 @@
 #     senv setup-key [nom]    alias de create-new-encryption-key
 #     senv remove-encryption-key  liste les clés (techno, date) et supprime celle choisie
 #     senv register           enregistre les identités YubiKey et la clé principale
-#     senv init [.env] [sortie]  chiffre un .env en clair vers .env.secure
+#     senv init [.env] [sortie]  chiffre un .env en clair vers <.env>.secure (vide si .env absent)
 #     senv decode [fichier] [sortie]  déchiffre .env.secure vers un .env en clair
 #     senv load   [fichier]   déchiffre et charge les variables dans le shell courant
 #     senv set    [fichier]   alias de load
@@ -126,10 +126,11 @@ Clé principale (une seule clé chiffre, les autres déchiffrent encore) :
 
 Fichiers (par défaut ./.env.secure dans le dossier courant) :
   init [.env] [sortie]    chiffre un .env en clair (défaut ./.env)
-                          vers sortie (défaut : .env.secure à côté du .env)
+                          vers sortie (défaut : <.env>.secure, ex. .env.prod.secure)
+                          crée un fichier chiffré vide si le .env est absent
   decode [fichier] [sortie]
                           déchiffre vers un .env en clair
-                          (défaut : .env à côté du fichier chiffré)
+                          (défaut : nom sans .secure, ex. .env.prod.secure -> .env.prod)
   load [fichier]          charge les variables dans le shell courant ; propose de
                           rechiffrer si ce n'est pas la clé principale
   set [fichier]           alias de load
@@ -654,27 +655,35 @@ _senv_validate() {
 
 # Chiffre un .env en clair, tel quel (avec ou sans 'export '). Le clair ne
 # transite que par la mémoire et un pipe ; le .env d'origine peut ensuite
-# être effacé.
+# être effacé. Sortie par défaut : <.env>.secure (.env.prod -> .env.prod.secure).
+# Si le .env n'existe pas, crée un fichier chiffré vide (à remplir avec edit).
 _senv_import() (
   src=$1 out=$2 rcp=$3
   umask 077
-  [ -n "$out" ] || out="$(dirname "$src")/.env.secure"
-  [ -f "$src" ] || { echo "senv: $src introuvable" >&2; exit 1; }
+  [ -n "$out" ] || out="$src.secure"
   [ -r "$rcp" ] || { echo "senv: $rcp absent, lancez 'senv register'" >&2; exit 1; }
   if [ -e "$out" ]; then
     _senv_ask "$out existe déjà, écraser ?" n || { echo "senv: abandon" >&2; exit 1; }
   fi
 
-  p=$(tr -d '\r' < "$src") || exit 1
-  _senv_validate "$p" || { echo "senv: $src non chiffré, corrigez-le" >&2; exit 1; }
+  p=
+  if [ -f "$src" ]; then
+    p=$(tr -d '\r' < "$src") || exit 1
+    _senv_validate "$p" || { echo "senv: $src non chiffré, corrigez-le" >&2; exit 1; }
+  fi
+  mkdir -p "$(dirname "$out")" || exit 1
 
   printf '%s\n' "$p" | age -R "$rcp" -o "$out.new" || {
     rm -f "$out.new"; echo "senv: échec du chiffrement" >&2; exit 1
   }
   mv -f "$out.new" "$out" || exit 1
-  echo "senv: $src -> $out" >&2
   _senv_used "$(dirname "$rcp")" "$(_senv_main_key "$rcp")" "$out"
 
+  if [ ! -f "$src" ]; then
+    echo "senv: $src absent, $out créé vide ; 'senv edit $out' pour le remplir" >&2
+    exit 0
+  fi
+  echo "senv: $src -> $out" >&2
   if _senv_ask "effacer $src (en clair) ?" n; then
     _senv_wipe "$src" && echo "senv: $src effacé" >&2
   else
@@ -812,7 +821,10 @@ _senv_reencrypt() (
 _senv_decode() (
   f=$1 out=$2 cfg=$3
   umask 077
-  [ -n "$out" ] || out="$(dirname "$f")/.env"
+  case $f in
+    *?.secure) [ -n "$out" ] || out=${f%.secure} ;;
+    *)         [ -n "$out" ] || out="$(dirname "$f")/.env" ;;
+  esac
   [ -f "$f" ] || { echo "senv: $f introuvable" >&2; exit 1; }
   if [ -e "$out" ]; then
     _senv_ask "$out existe déjà, écraser ?" n || { echo "senv: abandon" >&2; exit 1; }

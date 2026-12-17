@@ -33,7 +33,7 @@ Each project has its own encrypted file, `./.env.secure` by default:
 
 ```sh
 cd my-project
-senv init      # encrypt ./.env into ./.env.secure, then offer to wipe ./.env
+senv init      # encrypt ./.env into ./.env.secure (empty if ./.env is missing), then offer to wipe ./.env
 senv load      # load the variables into the current shell
 senv edit      # decrypt, open in vim, re-encrypt
 ```
@@ -44,8 +44,8 @@ senv edit      # decrypt, open in vim, re-encrypt
 | `senv create-new-encryption-key [name]` | create a post-quantum age key on the YubiKey (touch, no PIN); it becomes the main key (`setup-key`: alias) |
 | `senv remove-encryption-key` | list the YubiKey age keys (technology, creation date, last use on this machine, main key), offer to re-encrypt the known files still using the chosen one, then delete it (never the main key) |
 | `senv register` | save the YubiKey identities (decryption) and the main key (encryption) |
-| `senv init [.env] [output]` | encrypt a plaintext `.env` (default `./.env`) into `output` (default `.env.secure` next to the `.env`) |
-| `senv decode [file] [output]` | decrypt into a plaintext `.env` (default: next to the encrypted file) |
+| `senv init [.env] [output]` | encrypt a plaintext `.env` (default `./.env`) into `output` (default `<.env>.secure`, e.g. `.env.prod` -> `.env.prod.secure`); creates an empty encrypted file if the `.env` is missing |
+| `senv decode [file] [output]` | decrypt into a plaintext `.env` (default: the name without `.secure`, e.g. `.env.prod.secure` -> `.env.prod`) |
 | `senv load [file]` | decrypt and export the variables; offers to re-encrypt a file that does not use the main key |
 | `senv unset [file]` | decrypt and remove those variables from the current shell |
 | `senv edit [file]` | edit in vim, then re-encrypt (creates the file if missing) |

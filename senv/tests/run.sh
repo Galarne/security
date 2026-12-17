@@ -319,11 +319,40 @@ t_init_paths_crlf() {
   printf 'A=1\r\nB=2\r\n' > "$W/sub/prod.env"
   sx 'senv init sub/prod.env'
   assert_rc 0
-  assert_file "$W/sub/.env.secure" "sortie à côté du .env"
-  assert_eq "$(dec_secure "$W/sub/.env.secure")" $'A=1\nB=2' "CR retirés"
+  assert_file "$W/sub/prod.env.secure" "sortie : <.env>.secure"
+  assert_eq "$(dec_secure "$W/sub/prod.env.secure")" $'A=1\nB=2' "CR retirés"
   sx 'senv init sub/prod.env out/x.secure'
   assert_rc 0
   assert_file "$W/out/x.secure" "sortie explicite"
+}
+
+t_init_env_prod() {
+  prep_keys
+  printf 'A=prod\n' > "$W/.env.prod"
+  IN=$'n\n'
+  sx 'senv init .env.prod'
+  assert_rc 0
+  assert_file "$W/.env.prod.secure"
+  assert_nofile "$W/.env.secure"
+  assert_eq "$(dec_secure "$W/.env.prod.secure")" "A=prod" "contenu"
+  rm -f "$W/.env.prod"
+  sx 'senv decode .env.prod.secure'
+  assert_rc 0
+  assert_eq "$(cat "$W/.env.prod")" "A=prod" "decode -> .env.prod"
+}
+
+t_init_missing() {
+  prep_keys
+  sx 'senv init'
+  assert_rc 0
+  assert_file "$W/.env.secure" "créé sans .env"
+  assert_mode "$W/.env.secure" "-rw-------"
+  assert_nofile "$W/.env"
+  assert_eq "$(dec_secure "$W/.env.secure")" "" "vide"
+  assert_has "$ERR" "senv edit" "conseil edit"
+  sx 'senv init sub/.env.staging'
+  assert_rc 0
+  assert_file "$W/sub/.env.staging.secure" "dossier créé"
 }
 
 t_init_errors() {
@@ -331,10 +360,6 @@ t_init_errors() {
   sx 'senv init'
   assert_rc 1
   assert_has "$ERR" "lancez 'senv register'" "destinataire absent"
-  prep_keys
-  sx 'senv init absent.env'
-  assert_rc 1
-  assert_has "$ERR" "absent.env introuvable"
 }
 
 t_decode() {
